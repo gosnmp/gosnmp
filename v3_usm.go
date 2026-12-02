@@ -572,7 +572,13 @@ func extendKeyBlumenthal(authProtocol SnmpV3AuthProtocol, password, engineID str
 	return append(key, newkey.Sum(nil)...), err
 }
 
-// Changed: New function to calculate the Privacy Key for abstract AES
+// genlocalPrivKey derives the localized privacy key.
+//
+// When the auth-localized key is already long enough for the privacy protocol
+// (e.g. SHA-1 → 20 bytes for AES-128), skip Reeder/Blumenthal extension. Those
+// algorithms run a second 1 MiB password hash keyed by the engine ID; skipping
+// them avoids large CPU cost and passwordKeyHashCache growth per fresh engine
+// ID while producing the same truncated AES-128 key.
 func genlocalPrivKey(privProtocol SnmpV3PrivProtocol, authProtocol SnmpV3AuthProtocol, password, engineID string) ([]byte, error) {
 	var keylen int
 	var localPrivKey []byte
@@ -587,26 +593,30 @@ func genlocalPrivKey(privProtocol SnmpV3PrivProtocol, authProtocol SnmpV3AuthPro
 		keylen = 32
 	}
 
-	switch privProtocol {
-	case AES, AES192C, AES256C:
-		localPrivKey, err = extendKeyReeder(authProtocol, password, engineID)
-
-	case AES192, AES256:
-		localPrivKey, err = extendKeyBlumenthal(authProtocol, password, engineID)
-
-	default:
-		localPrivKey, err = genlocalkey(authProtocol, password, engineID)
-	}
-
+	localPrivKey, err = genlocalkey(authProtocol, password, engineID)
 	if err != nil {
 		return nil, err
 	}
+	if len(localPrivKey) >= keylen {
+		return localPrivKey[:keylen], nil
+	}
 
+	switch privProtocol {
+	case AES, AES192C, AES256C:
+		localPrivKey, err = extendKeyReeder(authProtocol, password, engineID)
+	case AES192, AES256:
+		localPrivKey, err = extendKeyBlumenthal(authProtocol, password, engineID)
+	default:
+		return []byte{}, fmt.Errorf("genlocalPrivKey: privProtocol: %v len(localPrivKey): %d, keylen: %d",
+			privProtocol, len(localPrivKey), keylen)
+	}
+	if err != nil {
+		return nil, err
+	}
 	if len(localPrivKey) < keylen {
 		return []byte{}, fmt.Errorf("genlocalPrivKey: privProtocol: %v len(localPrivKey): %d, keylen: %d",
 			privProtocol, len(localPrivKey), keylen)
 	}
-
 	return localPrivKey[:keylen], nil
 }
 
