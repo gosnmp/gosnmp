@@ -69,6 +69,14 @@ func newV3HarnessClient(port uint16, flags SnmpV3MsgFlags, creds v3TestAgentCred
 	return gs, sp
 }
 
+// v3HarnessSeedSession sets up an established session for the agent's local context.
+func v3HarnessSeedSession(gs *GoSNMP, sp *UsmSecurityParameters, boots, engineTime uint32) {
+	gs.ContextEngineID = v3HarnessEngineID
+	sp.AuthoritativeEngineID = v3HarnessEngineID
+	sp.AuthoritativeEngineBoots = boots
+	sp.AuthoritativeEngineTime = engineTime
+}
+
 func v3HarnessConnect(t *testing.T, gs *GoSNMP) {
 	t.Helper()
 	require.NoError(t, gs.Connect())
@@ -154,18 +162,27 @@ func requireSysDescrResult(t *testing.T, result *SnmpPacket) {
 	require.Equal(t, []byte(v3HarnessSysDescrValue), result.Variables[0].Value)
 }
 
-// TestV3HarnessColdStartGetAuthNoPriv pins the full cold-start flow:
-// blank discovery probe, usmStatsUnknownEngineIDs REPORT, engine parameter
-// adoption, authenticated GetRequest, GetResponse.
+// TestV3HarnessColdStartGetAuthNoPriv checks that a blank discovery probe
+// ignores a signed Report it cannot verify, learns the engine ID from the
+// discovery Report that follows, and completes an authenticated GET.
 func TestV3HarnessColdStartGetAuthNoPriv(t *testing.T) {
 	agent := newV3TestAgent(t, v3HarnessEngineID, v3HarnessBoots, v3HarnessTime, v3HarnessCredsAuthNoPriv())
+	discoveryReport := v3AgentUnknownEngineIDsReport(agent)
 	agent.steps = []v3TestAgentStep{
-		v3AgentUnknownEngineIDsReport(agent),
+		func(req *v3TestAgentRequest) [][]byte {
+			signed := agent.reply(req, v3TestAgentReply{
+				pduType: Report,
+				vars:    []SnmpPDU{{Name: usmStatsUnsupportedSecLevels, Type: Counter32, Value: uint32(1)}},
+			})
+			return append(signed, discoveryReport(req)...)
+		},
 		v3AgentSysDescr(agent),
 	}
 	port := agent.startUDP(t)
 
 	gs, sp := newV3HarnessClient(port, AuthNoPriv, agent.creds)
+	var received int
+	gs.OnRecv = func(*GoSNMP) { received++ }
 	v3HarnessConnect(t, gs)
 	v3UnknownEngineIDsReportFixture.seedIDs(gs)
 
@@ -174,11 +191,11 @@ func TestV3HarnessColdStartGetAuthNoPriv(t *testing.T) {
 	requireSysDescrResult(t, result)
 
 	// The engine ID from the discovery REPORT is adopted into the session.
-	// Boots/time seeding from this REPORT is deliberately not asserted: the
-	// REPORT is unauthenticated, and tightened timeliness handling may stop
-	// trusting it without changing the observable flow pinned here.
+	// The agent checks the GET's HMAC and accepts it without a timeliness
+	// check. This two-exchange script leaves its boots/time unasserted.
 	require.Equal(t, v3HarnessEngineID, sp.AuthoritativeEngineID)
 
+	require.Equal(t, 3, received)
 	require.Equal(t, 2, agent.requestCount())
 	probe, get := agent.request(0), agent.request(1)
 
@@ -236,9 +253,7 @@ func TestV3HarnessNotInTimeWindowResend(t *testing.T) {
 
 	gs, sp := newV3HarnessClient(port, AuthNoPriv, agent.creds)
 	// Pre-seed an established session with stale engine time.
-	sp.AuthoritativeEngineID = v3HarnessEngineID
-	sp.AuthoritativeEngineBoots = staleBoots
-	sp.AuthoritativeEngineTime = staleTime
+	v3HarnessSeedSession(gs, sp, staleBoots, staleTime)
 	var retries, finished int
 	gs.OnRetry = func(*GoSNMP) { retries++ }
 	gs.OnFinish = func(*GoSNMP) { finished++ }
@@ -281,9 +296,10 @@ func TestV3HarnessImmediateSuccessAccounting(t *testing.T) {
 	port := agent.startUDP(t)
 
 	gs, sp := newV3HarnessClient(port, AuthNoPriv, agent.creds)
-	sp.AuthoritativeEngineID = v3HarnessEngineID
-	sp.AuthoritativeEngineBoots = v3HarnessBoots
-	sp.AuthoritativeEngineTime = v3HarnessTime
+	v3HarnessSeedSession(gs, sp, v3HarnessBoots, v3HarnessTime)
+	contextEngineID := v3HarnessEngineID + "-context"
+	gs.ContextEngineID = contextEngineID
+	gs.ContextName = "harness-context"
 	var retries, finished int
 	gs.OnRetry = func(*GoSNMP) { retries++ }
 	gs.OnFinish = func(*GoSNMP) { finished++ }
@@ -293,6 +309,11 @@ func TestV3HarnessImmediateSuccessAccounting(t *testing.T) {
 	require.NoError(t, err)
 	requireSysDescrResult(t, result)
 	require.Equal(t, 1, agent.requestCount())
+	request := agent.request(0).Packet
+	require.Equal(t, contextEngineID, request.ContextEngineID)
+	require.Equal(t, request.ContextEngineID, result.ContextEngineID)
+	require.Equal(t, "harness-context", request.ContextName)
+	require.Equal(t, request.ContextName, result.ContextName)
 	require.Equal(t, 0, retries)
 	require.Equal(t, 1, finished)
 }
@@ -303,6 +324,7 @@ func TestV3HarnessImmediateSuccessAccounting(t *testing.T) {
 // message, and that such a response does not reset the session's engine state.
 func TestV3HarnessRejectsUnauthenticatedDiscoveryShapedResponse(t *testing.T) {
 	agent := newV3TestAgent(t, v3HarnessEngineID, v3HarnessBoots, v3HarnessTime, v3HarnessCredsAuthNoPriv())
+	sysDescr := v3AgentSysDescr(agent)
 	agent.steps = []v3TestAgentStep{func(req *v3TestAgentRequest) [][]byte {
 		forged := &SnmpPacket{
 			Version:            Version3,
@@ -312,7 +334,9 @@ func TestV3HarnessRejectsUnauthenticatedDiscoveryShapedResponse(t *testing.T) {
 			PDUType:            GetResponse,
 			MsgID:              req.Packet.MsgID,
 			RequestID:          req.Packet.RequestID,
-			Error:              GenErr,
+			ContextEngineID:    req.Packet.ContextEngineID,
+			ContextName:        req.Packet.ContextName,
+			Error:              TooBig,
 			Logger:             agent.logger,
 		}
 		out, err := forged.MarshalMsg()
@@ -320,21 +344,15 @@ func TestV3HarnessRejectsUnauthenticatedDiscoveryShapedResponse(t *testing.T) {
 			agent.sendErr(fmt.Errorf("marshaling forged reply: %w", err))
 			return nil
 		}
-		return [][]byte{out}
+		return append([][]byte{out}, sysDescr(req)...)
 	}}
 	port := agent.startUDP(t)
 
 	gs, sp := newV3HarnessClient(port, AuthNoPriv, agent.creds)
-	sp.AuthoritativeEngineID = v3HarnessEngineID
-	sp.AuthoritativeEngineBoots = v3HarnessBoots
-	sp.AuthoritativeEngineTime = v3HarnessTime
+	v3HarnessSeedSession(gs, sp, v3HarnessBoots, v3HarnessTime)
 	v3HarnessConnect(t, gs)
 
-	result, err := gs.Get([]string{v3HarnessSysDescrOID})
-	require.Error(t, err)
-	require.Nil(t, result)
-	require.Equal(t, v3HarnessEngineID, sp.AuthoritativeEngineID)
-	require.Equal(t, v3HarnessBoots, sp.AuthoritativeEngineBoots)
+	requireV3ReplyDiscarded(t, gs, sp, agent)
 }
 
 // forgeV3Reply builds an unauthenticated reply with request-id 0, which the
@@ -377,7 +395,7 @@ func TestV3HarnessRejectsDiscoveryReportWithoutEngineID(t *testing.T) {
 	require.ErrorContains(t, err, "invalid authoritative engine ID")
 	require.Empty(t, result.Variables)
 	require.Empty(t, sp.AuthoritativeEngineID)
-	requireRequestCount(t, agent, 1)
+	require.Equal(t, 1, agent.requestCount())
 }
 
 // TestV3HarnessDiscoveryIgnoresUnauthenticatedResponse checks that while the
@@ -414,9 +432,7 @@ func TestV3HarnessTimeoutAllAttemptsDropped(t *testing.T) {
 	port := agent.startUDP(t)
 
 	gs, sp := newV3HarnessClient(port, AuthNoPriv, agent.creds)
-	sp.AuthoritativeEngineID = v3HarnessEngineID
-	sp.AuthoritativeEngineBoots = v3HarnessBoots
-	sp.AuthoritativeEngineTime = v3HarnessTime
+	v3HarnessSeedSession(gs, sp, v3HarnessBoots, v3HarnessTime)
 	gs.Timeout = 150 * time.Millisecond
 	gs.Retries = 2
 	var retries int
@@ -450,9 +466,7 @@ func TestV3HarnessRetriesZeroTimeout(t *testing.T) {
 	port := agent.startUDP(t)
 
 	gs, sp := newV3HarnessClient(port, AuthNoPriv, agent.creds)
-	sp.AuthoritativeEngineID = v3HarnessEngineID
-	sp.AuthoritativeEngineBoots = v3HarnessBoots
-	sp.AuthoritativeEngineTime = v3HarnessTime
+	v3HarnessSeedSession(gs, sp, v3HarnessBoots, v3HarnessTime)
 	gs.Timeout = 150 * time.Millisecond
 	v3HarnessConnect(t, gs)
 
@@ -470,9 +484,7 @@ func TestV3HarnessDropFirstAttemptThenRespond(t *testing.T) {
 	port := agent.startUDP(t)
 
 	gs, sp := newV3HarnessClient(port, AuthNoPriv, agent.creds)
-	sp.AuthoritativeEngineID = v3HarnessEngineID
-	sp.AuthoritativeEngineBoots = v3HarnessBoots
-	sp.AuthoritativeEngineTime = v3HarnessTime
+	v3HarnessSeedSession(gs, sp, v3HarnessBoots, v3HarnessTime)
 	gs.Timeout = 150 * time.Millisecond
 	gs.Retries = 1
 	v3HarnessConnect(t, gs)
@@ -536,5 +548,521 @@ func TestV3HarnessTCPFraming(t *testing.T) {
 		require.Error(t, err, name)
 		// Truncation inside a message must not read as a clean close.
 		require.NotErrorIs(t, err, io.EOF, name)
+	}
+}
+
+// The tests below check that an established session takes the security
+// level of an incoming message from the message's own msgFlags (RFC 3412
+// section 7.2 step 5), verifies every message that claims authentication, and
+// accepts ordinary responses only at the request's level (step 12). An
+// authenticated request keeps waiting after an unsigned Report or a Report
+// without varbinds. A verified authNoPriv time-window Report can trigger
+// recovery for an authPriv request (RFC 3414 section 3.2 step 7(a)).
+
+// setV3MsgFlags returns a copy of a marshaled v3 message with its msgFlags
+// octet replaced, for flag combinations the marshaling code won't produce.
+// The msgFlags field is the one-octet OCTET STRING followed by the USM
+// msgSecurityModel INTEGER in msgGlobalData. It is called from agent steps,
+// which run on the agent's goroutine, so it reports with t.Errorf rather
+// than stopping the test there.
+func setV3MsgFlags(t *testing.T, msg []byte, flags SnmpV3MsgFlags) []byte {
+	t.Helper()
+	out := append([]byte(nil), msg...)
+	for i := 0; i+6 <= len(out); i++ {
+		if out[i] == byte(OctetString) && out[i+1] == 1 &&
+			bytes.Equal(out[i+3:i+6], []byte{byte(Integer), 1, byte(UserSecurityModel)}) {
+			out[i+2] = byte(flags)
+			return out
+		}
+	}
+	t.Errorf("msgFlags not found in marshaled message")
+	return msg
+}
+
+// v3SeclevelReportThenSysDescr sends the Report and the ordinary response
+// to the same request. Only the Report uses the supplied boots and time.
+func v3SeclevelReportThenSysDescr(a *v3TestAgent, r v3TestAgentReply, boots, engineTime uint32) v3TestAgentStep {
+	r.pduType = Report
+	r.boots = &boots
+	r.engineTime = &engineTime
+	sysDescr := v3AgentSysDescr(a)
+	return func(req *v3TestAgentRequest) [][]byte {
+		return append(a.reply(req, r), sysDescr(req)...)
+	}
+}
+
+// requireV3SeclevelStateKept checks the established session's engine and clock.
+func requireV3SeclevelStateKept(t *testing.T, sp *UsmSecurityParameters) {
+	t.Helper()
+	require.Equal(t, v3HarnessEngineID, sp.AuthoritativeEngineID)
+	require.Equal(t, v3HarnessBoots, sp.AuthoritativeEngineBoots)
+	requireEngineTimeNear(t, v3HarnessTime, sp.AuthoritativeEngineTime)
+}
+
+// Check engine state before processing the second reply. A successful
+// GET stores the reply's engine parameters and could mask an earlier update.
+func requireV3ReplyDiscarded(t *testing.T, gs *GoSNMP, sp *UsmSecurityParameters, agent *v3TestAgent) {
+	t.Helper()
+	received := 0
+	gs.OnRecv = func(*GoSNMP) {
+		received++
+		if received == 2 {
+			requireV3SeclevelStateKept(t, sp)
+		}
+	}
+
+	result, err := gs.Get([]string{v3HarnessSysDescrOID})
+	require.NoError(t, err)
+	requireSysDescrResult(t, result)
+	require.Equal(t, 2, received)
+	require.Equal(t, 1, agent.requestCount())
+	requireV3SeclevelStateKept(t, sp)
+}
+
+// TestV3SeclevelUnauthenticatedReportIsDiscarded checks that a noAuthNoPriv
+// Report can't end an authenticated request, whatever it reports: it is
+// discarded, the reply that follows completes the same attempt, and the
+// Report's engine boots and time are not stored.
+func TestV3SeclevelUnauthenticatedReportIsDiscarded(t *testing.T) {
+	noAuth := NoAuthNoPriv
+	for _, tc := range []struct {
+		name  string
+		level SnmpV3MsgFlags
+		creds v3TestAgentCreds
+		oid   string
+	}{
+		{"notInTimeWindows authNoPriv", AuthNoPriv, v3HarnessCredsAuthNoPriv(), usmStatsNotInTimeWindows},
+		{"notInTimeWindows authPriv", AuthPriv, v3HarnessCredsAuthPriv(), usmStatsNotInTimeWindows},
+		{"unknownUserNames", AuthNoPriv, v3HarnessCredsAuthNoPriv(), usmStatsUnknownUserNames},
+		{"unknownEngineIDs", AuthNoPriv, v3HarnessCredsAuthNoPriv(), usmStatsUnknownEngineIDs},
+		{"unknown OID", AuthNoPriv, v3HarnessCredsAuthNoPriv(), ".1.3.6.1.4.1.99999.1.0"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := newV3TestAgent(t, v3HarnessEngineID, v3HarnessBoots, v3HarnessTime, tc.creds)
+			agent.steps = []v3TestAgentStep{v3SeclevelReportThenSysDescr(agent, v3TestAgentReply{
+				vars:     []SnmpPDU{{Name: tc.oid, Type: Counter32, Value: uint32(1)}},
+				msgFlags: &noAuth,
+			}, 99, 5)}
+			port := agent.startUDP(t)
+
+			gs, sp := newV3HarnessClient(port, tc.level, agent.creds)
+			v3HarnessSeedSession(gs, sp, v3HarnessBoots, v3HarnessTime)
+			v3HarnessConnect(t, gs)
+
+			requireV3ReplyDiscarded(t, gs, sp, agent)
+		})
+	}
+}
+
+// TestV3SeclevelDiscardsReportWithLocalizedKey checks that a Report naming
+// another engine, which a session holding only a localized key can't process,
+// is discarded instead of ending the GET, whether it is unsigned or claims
+// authentication.
+func TestV3SeclevelDiscardsReportWithLocalizedKey(t *testing.T) {
+	for _, flags := range []SnmpV3MsgFlags{NoAuthNoPriv, AuthNoPriv} {
+		t.Run(flags.String(), func(t *testing.T) {
+			agent := newV3TestAgent(t, v3HarnessEngineID, v3HarnessBoots, v3HarnessTime, v3HarnessCredsAuthNoPriv())
+			other := newV3TestAgent(t, v3HarnessEngineID+"-new", 99, 5, agent.creds)
+			ids := &SnmpPacket{MsgID: 17, RequestID: 23}
+			report := other.reply(&v3TestAgentRequest{Packet: ids}, v3TestAgentReply{
+				pduType:  Report,
+				vars:     []SnmpPDU{{Name: usmStatsUnknownEngineIDs, Type: Counter32, Value: uint32(1)}},
+				msgFlags: &flags,
+			})
+			require.Len(t, report, 1)
+
+			// Parsing with the passphrase verifies the signed Report's digest
+			// using the key localized to the engine named on the wire.
+			packet, err := agent.parse(report[0])
+			require.NoError(t, err)
+			require.Equal(t, flags, packet.MsgFlags)
+			require.Equal(t, other.engineID, packet.SecurityParameters.(*UsmSecurityParameters).AuthoritativeEngineID)
+
+			sysDescr := v3AgentSysDescr(agent)
+			agent.steps = []v3TestAgentStep{func(req *v3TestAgentRequest) [][]byte {
+				return append(report, sysDescr(req)...)
+			}}
+			port := agent.startUDP(t)
+
+			gs, sp := newV3HarnessClient(port, AuthNoPriv, agent.creds)
+			v3HarnessSeedSession(gs, sp, v3HarnessBoots, v3HarnessTime)
+			require.NoError(t, sp.InitSecurityKeys())
+			sp.AuthenticationPassphrase = ""
+			v3HarnessConnect(t, gs)
+			gs.SetMsgID(ids.MsgID - 1)
+			gs.SetRequestID(ids.RequestID - 1)
+
+			requireV3ReplyDiscarded(t, gs, sp, agent)
+			request := agent.request(0).Packet
+			require.Equal(t, request.MsgID, packet.MsgID)
+			require.Equal(t, request.RequestID, packet.RequestID)
+		})
+	}
+}
+
+// TestV3SeclevelDiscardsTamperedSignedReply checks that a signed reply whose
+// digest no longer matches is discarded, and that the genuine reply that
+// follows completes the same GET, at both authenticated levels.
+func TestV3SeclevelDiscardsTamperedSignedReply(t *testing.T) {
+	for _, tc := range []struct {
+		level SnmpV3MsgFlags
+		creds v3TestAgentCreds
+	}{
+		{AuthNoPriv, v3HarnessCredsAuthNoPriv()},
+		{AuthPriv, v3HarnessCredsAuthPriv()},
+	} {
+		t.Run(tc.level.String(), func(t *testing.T) {
+			agent := newV3TestAgent(t, v3HarnessEngineID, v3HarnessBoots, v3HarnessTime, tc.creds)
+			sysDescr := v3AgentSysDescr(agent)
+			agent.steps = []v3TestAgentStep{func(req *v3TestAgentRequest) [][]byte {
+				out := sysDescr(req)
+				if len(out) != 1 {
+					return out
+				}
+				// The last byte belongs to the sysDescr value or its ciphertext.
+				tampered := append([]byte(nil), out[0]...)
+				tampered[len(tampered)-1] ^= 0xff
+				return [][]byte{tampered, out[0]}
+			}}
+			port := agent.startUDP(t)
+
+			gs, sp := newV3HarnessClient(port, tc.level, agent.creds)
+			v3HarnessSeedSession(gs, sp, v3HarnessBoots, v3HarnessTime)
+			v3HarnessConnect(t, gs)
+
+			var received int
+			gs.OnRecv = func(*GoSNMP) { received++ }
+			result, err := gs.Get([]string{v3HarnessSysDescrOID})
+			require.NoError(t, err)
+			requireSysDescrResult(t, result)
+			require.Equal(t, 2, received)
+			require.Equal(t, 1, agent.requestCount())
+		})
+	}
+}
+
+// TestV3SeclevelEmptyReportIsDiscarded checks that a Report without varbinds
+// leaves the GET waiting for its ordinary response. A signed Report uses
+// the current clock because USM processes timeliness before the scoped PDU.
+func TestV3SeclevelEmptyReportIsDiscarded(t *testing.T) {
+	for _, tc := range []struct {
+		requestLevel SnmpV3MsgFlags
+		reportLevel  SnmpV3MsgFlags
+		creds        v3TestAgentCreds
+	}{
+		{AuthNoPriv, NoAuthNoPriv, v3HarnessCredsAuthNoPriv()},
+		{AuthPriv, NoAuthNoPriv, v3HarnessCredsAuthPriv()},
+		{AuthNoPriv, AuthNoPriv, v3HarnessCredsAuthNoPriv()},
+		{AuthPriv, AuthPriv, v3HarnessCredsAuthPriv()},
+	} {
+		t.Run(tc.reportLevel.String()+" Report on "+tc.requestLevel.String(), func(t *testing.T) {
+			agent := newV3TestAgent(t, v3HarnessEngineID, v3HarnessBoots, v3HarnessTime, tc.creds)
+			boots, engineTime := v3HarnessBoots, v3HarnessTime
+			if tc.reportLevel == NoAuthNoPriv {
+				boots, engineTime = 99, 5
+			}
+			report := v3TestAgentReply{msgFlags: &tc.reportLevel}
+			agent.steps = []v3TestAgentStep{v3SeclevelReportThenSysDescr(agent, report, boots, engineTime)}
+			port := agent.startUDP(t)
+
+			gs, sp := newV3HarnessClient(port, tc.requestLevel, agent.creds)
+			v3HarnessSeedSession(gs, sp, v3HarnessBoots, v3HarnessTime)
+			v3HarnessConnect(t, gs)
+
+			requireV3ReplyDiscarded(t, gs, sp, agent)
+		})
+	}
+}
+
+// TestV3SeclevelVerifiesClaimedAuthentication checks that a noAuthNoPriv
+// session verifies a message whose msgFlags claim authentication instead of
+// trusting it. An authNoPriv usmStatsNotInTimeWindows Report is not acted on
+// when it is signed with another key, or when the session has no key at all
+// to check it with.
+func TestV3SeclevelVerifiesClaimedAuthentication(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		clientCreds v3TestAgentCreds
+		wantErr     string
+	}{
+		{
+			name:        "wrong key",
+			clientCreds: v3TestAgentCreds{username: v3HarnessUser, authProto: SHA, authPass: "not-the-agents-key"},
+			wantErr:     "incoming packet is not authentic",
+		},
+		{
+			name:        "no authentication protocol",
+			clientCreds: v3TestAgentCreds{username: v3HarnessUser},
+			wantErr:     "authentication parameters are not configured",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			agent := newV3TestAgent(t, v3HarnessEngineID, v3HarnessBoots, v3HarnessTime, v3HarnessCredsAuthNoPriv())
+			ids := &SnmpPacket{MsgID: 17, RequestID: 23}
+			boots, engineTime := uint32(99), uint32(5)
+			report := agent.reply(&v3TestAgentRequest{Packet: ids}, v3TestAgentReply{
+				pduType:    Report,
+				vars:       []SnmpPDU{{Name: usmStatsNotInTimeWindows, Type: Counter32, Value: uint32(1)}},
+				boots:      &boots,
+				engineTime: &engineTime,
+			})
+			require.Len(t, report, 1)
+			sysDescr := v3AgentSysDescr(agent)
+			agent.steps = []v3TestAgentStep{func(req *v3TestAgentRequest) [][]byte {
+				return append(report, sysDescr(req)...)
+			}}
+			port := agent.startUDP(t)
+
+			gs, sp := newV3HarnessClient(port, NoAuthNoPriv, tc.clientCreds)
+			v3HarnessSeedSession(gs, sp, v3HarnessBoots, v3HarnessTime)
+			v3HarnessConnect(t, gs)
+			gs.SetMsgID(ids.MsgID - 1)
+			gs.SetRequestID(ids.RequestID - 1)
+
+			// Header decoding clears the digest field. Preserve the Report for the GET.
+			require.NoError(t, sp.InitSecurityKeys())
+			msg := bytes.Clone(report[0])
+			result := &SnmpPacket{SecurityParameters: sp.Copy(), Logger: gs.Logger}
+			_, err := gs.unmarshalHeader(msg, result)
+			if tc.clientCreds.authProto > NoAuth {
+				require.NoError(t, err)
+				err = gs.verifyReceivedAuthentication(msg, result)
+			}
+			require.ErrorContains(t, err, tc.wantErr)
+
+			// Only the Report claims authentication during the GET.
+			credentials := &wrappedUSM{UsmSecurityParameters: sp}
+			gs.SecurityParameters = credentials
+			requireV3ReplyDiscarded(t, gs, sp, agent)
+			request := agent.request(0).Packet
+			require.Equal(t, ids.MsgID, request.MsgID)
+			require.Equal(t, ids.RequestID, request.RequestID)
+			require.Equal(t, tc.clientCreds.authProto > NoAuth, credentials.checkedDigest,
+				"digest verification during the GET")
+		})
+	}
+}
+
+func TestV3HeaderRejectsUnsignedReportBeforeUSM(t *testing.T) {
+	msg, err := v3UnknownEngineIDsReportFixture.decode()
+	require.NoError(t, err)
+
+	gs, sp := newV3HarnessClient(0, AuthNoPriv, v3HarnessCredsAuthNoPriv())
+	knownEngineID := v3HarnessEngineID + "-other"
+	sp.AuthoritativeEngineID = knownEngineID
+	require.NoError(t, sp.InitSecurityKeys())
+	sp.AuthenticationPassphrase = ""
+
+	result := &SnmpPacket{SecurityParameters: sp, Logger: gs.Logger}
+	_, err = gs.unmarshalHeaderWithAuthRequirement(msg, result, true)
+	require.ErrorIs(t, err, errUnauthenticatedResponse)
+	require.Equal(t, knownEngineID, sp.AuthoritativeEngineID)
+}
+
+// TestV3HeaderRejectsMalformedMsgFlags checks that msgFlags must be a
+// one-octet OCTET STRING, rather than leaving the security level unset.
+func TestV3HeaderRejectsMalformedMsgFlags(t *testing.T) {
+	header := func(msgFlags ...byte) []byte {
+		body := []byte{
+			byte(Integer), 1, 1, // msgID
+			byte(Integer), 2, 0x05, 0xdc, // msgMaxSize
+		}
+		body = append(body, msgFlags...)
+		body = append(body, byte(Integer), 1, byte(UserSecurityModel), byte(OctetString), 0)
+		return append([]byte{byte(Sequence), byte(len(body))}, body...)
+	}
+	gs := newTestGoSNMPv3(NoAuthNoPriv, &UsmSecurityParameters{})
+
+	for _, msgFlags := range [][]byte{
+		{byte(OctetString), 0},
+		{byte(OctetString), 2, byte(AuthNoPriv), 0},
+		{byte(OctetString), 0x80}, // indefinite BER length
+		{byte(Integer), 1, byte(AuthNoPriv)},
+	} {
+		result := &SnmpPacket{MsgFlags: AuthPriv, Logger: gs.Logger}
+		_, err := gs.unmarshalV3Header(header(msgFlags...), 0, result, false)
+		require.ErrorIs(t, err, errInvalidMsgFlags, "msgFlags %x", msgFlags)
+	}
+
+	_, err := gs.unmarshalV3Header(header(byte(OctetString), 1, byte(AuthPriv&^AuthNoPriv)), 0, &SnmpPacket{Logger: gs.Logger}, false)
+	require.ErrorIs(t, err, errInvalidMsgFlags)
+	require.ErrorContains(t, err, "privacy without authentication")
+
+	// A complete message with a valid msgFlags octet parses without error,
+	// and its flags replace whatever the packet held before.
+	valid := &SnmpPacket{
+		Version:            Version3,
+		MsgFlags:           NoAuthNoPriv,
+		SecurityModel:      UserSecurityModel,
+		SecurityParameters: &UsmSecurityParameters{UserName: v3HarnessUser, AuthoritativeEngineID: v3HarnessEngineID},
+		PDUType:            GetResponse,
+		MsgID:              1,
+		RequestID:          1,
+		Variables:          []SnmpPDU{{Name: v3HarnessSysDescrOID, Type: OctetString, Value: v3HarnessSysDescrValue}},
+	}
+	msg, err := valid.MarshalMsg()
+	require.NoError(t, err)
+	result := &SnmpPacket{MsgFlags: AuthPriv, SecurityParameters: &UsmSecurityParameters{}, Logger: gs.Logger}
+	_, err = gs.unmarshalHeader(msg, result)
+	require.NoError(t, err)
+	require.Equal(t, NoAuthNoPriv, result.MsgFlags)
+}
+
+func TestV3SeclevelRejectsMismatchedResponseLevel(t *testing.T) {
+	for _, tc := range []struct {
+		requestLevel  SnmpV3MsgFlags
+		responseLevel SnmpV3MsgFlags
+	}{
+		{AuthPriv, AuthNoPriv},
+		{AuthNoPriv, AuthPriv},
+	} {
+		t.Run(tc.responseLevel.String()+" response to "+tc.requestLevel.String(), func(t *testing.T) {
+			agent := newV3TestAgent(t, v3HarnessEngineID, v3HarnessBoots, v3HarnessTime, v3HarnessCredsAuthPriv())
+			sysDescr := v3AgentSysDescr(agent)
+			agent.steps = []v3TestAgentStep{func(req *v3TestAgentRequest) [][]byte {
+				first := agent.reply(req, v3TestAgentReply{
+					pduType:  GetResponse,
+					vars:     []SnmpPDU{{Name: v3HarnessSysDescrOID, Type: OctetString, Value: "mismatched level"}},
+					msgFlags: &tc.responseLevel,
+				})
+				return append(first, sysDescr(req)...)
+			}}
+			port := agent.startUDP(t)
+
+			gs, sp := newV3HarnessClient(port, tc.requestLevel, agent.creds)
+			v3HarnessSeedSession(gs, sp, v3HarnessBoots, v3HarnessTime)
+			v3HarnessConnect(t, gs)
+
+			var received int
+			gs.OnRecv = func(*GoSNMP) { received++ }
+			result, err := gs.Get([]string{v3HarnessSysDescrOID})
+			require.NoError(t, err)
+			requireSysDescrResult(t, result)
+			require.Equal(t, 2, received)
+			require.Equal(t, 1, agent.requestCount())
+		})
+	}
+}
+
+// A reply with privacy but no authentication is discarded. The next reply
+// completes the original GET.
+func TestV3SeclevelRejectsPrivWithoutAuth(t *testing.T) {
+	agent := newV3TestAgent(t, v3HarnessEngineID, v3HarnessBoots, v3HarnessTime, v3TestAgentCreds{username: v3HarnessUser})
+	sysDescr := v3AgentSysDescr(agent)
+	agent.steps = []v3TestAgentStep{func(req *v3TestAgentRequest) [][]byte {
+		first := agent.reply(req, v3TestAgentReply{
+			pduType: GetResponse,
+			vars:    []SnmpPDU{{Name: v3HarnessSysDescrOID, Type: OctetString, Value: "invalid flags reply"}},
+		})
+		if len(first) == 0 {
+			return nil
+		}
+		first[0] = setV3MsgFlags(t, first[0], AuthPriv&^AuthNoPriv)
+		return append(first, sysDescr(req)...)
+	}}
+	port := agent.startUDP(t)
+
+	gs, sp := newV3HarnessClient(port, NoAuthNoPriv, agent.creds)
+	v3HarnessSeedSession(gs, sp, v3HarnessBoots, v3HarnessTime)
+	v3HarnessConnect(t, gs)
+
+	var received int
+	gs.OnRecv = func(*GoSNMP) { received++ }
+	result, err := gs.Get([]string{v3HarnessSysDescrOID})
+	require.NoError(t, err)
+	requireSysDescrResult(t, result)
+	require.Equal(t, 2, received)
+	require.Equal(t, 1, agent.requestCount())
+}
+
+type wrappedUSM struct {
+	*UsmSecurityParameters
+	checkedDigest bool
+}
+
+func (w *wrappedUSM) isAuthentic(message []byte, packet *SnmpPacket) (bool, error) {
+	w.checkedDigest = true
+	return w.UsmSecurityParameters.isAuthentic(message, packet)
+}
+
+// TestV3SeclevelVerifiesThroughTheInterface checks that an authenticated
+// reply is verified through the SnmpV3SecurityParameters interface, so a type
+// that embeds *UsmSecurityParameters still works.
+func TestV3SeclevelVerifiesThroughTheInterface(t *testing.T) {
+	agent := newV3TestAgent(t, v3HarnessEngineID, v3HarnessBoots, v3HarnessTime, v3HarnessCredsAuthNoPriv())
+	agent.steps = []v3TestAgentStep{v3AgentSysDescr(agent)}
+	port := agent.startUDP(t)
+
+	gs, sp := newV3HarnessClient(port, AuthNoPriv, agent.creds)
+	v3HarnessSeedSession(gs, sp, v3HarnessBoots, v3HarnessTime)
+	credentials := &wrappedUSM{UsmSecurityParameters: sp}
+	gs.SecurityParameters = credentials
+	v3HarnessConnect(t, gs)
+
+	result, err := gs.Get([]string{v3HarnessSysDescrOID})
+	require.NoError(t, err)
+	requireSysDescrResult(t, result)
+	require.True(t, credentials.checkedDigest, "the session wrapper must verify the reply")
+	require.Equal(t, 1, agent.requestCount())
+}
+
+// TestV3SeclevelAuthPrivHonoursAuthenticatedReport checks that an
+// authenticated Report below an authPriv request's level is still acted on,
+// as RFC 3414 section 3.2 step 7(a) sends usmStatsNotInTimeWindows authNoPriv.
+func TestV3SeclevelAuthPrivHonoursAuthenticatedReport(t *testing.T) {
+	const staleBoots, staleTime uint32 = 1, 100
+	authNoPriv := AuthNoPriv
+	zero := uint32(0) // USM checks timeliness before decrypting the request-id.
+	agent := newV3TestAgent(t, v3HarnessEngineID, v3HarnessBoots, v3HarnessTime, v3HarnessCredsAuthPriv())
+	agent.steps = []v3TestAgentStep{
+		func(req *v3TestAgentRequest) [][]byte {
+			return agent.reply(req, v3TestAgentReply{
+				pduType:   Report,
+				vars:      []SnmpPDU{{Name: usmStatsNotInTimeWindows, Type: Counter32, Value: uint32(1)}},
+				msgFlags:  &authNoPriv,
+				requestID: &zero,
+			})
+		},
+		v3AgentSysDescr(agent),
+	}
+	port := agent.startUDP(t)
+
+	gs, sp := newV3HarnessClient(port, AuthPriv, agent.creds)
+	v3HarnessSeedSession(gs, sp, staleBoots, staleTime)
+	v3HarnessConnect(t, gs)
+
+	result, err := gs.Get([]string{v3HarnessSysDescrOID})
+	require.NoError(t, err)
+	requireSysDescrResult(t, result)
+	require.Equal(t, 2, agent.requestCount())
+	resend := agent.request(1)
+	require.Equal(t, GetRequest, resend.Packet.PDUType)
+	require.Equal(t, AuthPriv, resend.Packet.MsgFlags&AuthPriv)
+	require.Equal(t, v3HarnessBoots, v3ReqSecParams(t, resend).AuthoritativeEngineBoots)
+}
+
+func TestV3SeclevelScopedPDUPrivacy(t *testing.T) {
+	for _, level := range []SnmpV3MsgFlags{AuthNoPriv, AuthPriv} {
+		t.Run(level.String(), func(t *testing.T) {
+			gs, sp := newV3HarnessClient(0, level, v3HarnessCredsAuthPriv())
+			v3HarnessSeedSession(gs, sp, v3HarnessBoots, v3HarnessTime)
+			require.NoError(t, sp.InitSecurityKeys())
+			msg, err := gs.SnmpEncodePacket(GetRequest, []SnmpPDU{{Name: v3HarnessSysDescrOID, Type: Null}}, 0, 0)
+			require.NoError(t, err)
+
+			result := &SnmpPacket{SecurityParameters: sp.Copy(), Logger: gs.Logger}
+			cursor, err := gs.unmarshalHeader(msg, result)
+			require.NoError(t, err)
+			require.Equal(t, level, result.MsgFlags&AuthPriv)
+
+			// Decryption can overwrite the ciphertext. Keep the original for
+			// the second call, which changes only the decoded privacy bit.
+			_, _, err = gs.decryptPacket(bytes.Clone(msg), cursor, result)
+			require.NoError(t, err)
+
+			result.MsgFlags ^= AuthPriv &^ AuthNoPriv
+			_, _, err = gs.decryptPacket(msg, cursor, result)
+			require.ErrorContains(t, err, "scopedPDU encryption does not match msgFlags")
+		})
 	}
 }
