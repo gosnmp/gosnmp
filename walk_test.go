@@ -6,7 +6,28 @@
 
 package gosnmp
 
-import "testing"
+import (
+	"testing"
+
+	"github.com/stretchr/testify/require"
+)
+
+// TestBulkWalkTrailingDotRootOID guards issue #480: a walk rooted at an OID
+// with a trailing dot must be rejected with an explicit error instead of
+// silently walking nothing.
+func TestBulkWalkTrailingDotRootOID(t *testing.T) {
+	gs := newTestGoSNMP()
+	err := gs.BulkWalk(".1.0.8802.1.1.2.1.3.7.", func(pdu SnmpPDU) error { return nil })
+	require.ErrorContains(t, err, "trailing dot is not allowed")
+}
+
+// TestWalkTrailingDotRootOID covers the same rejection for the plain Walk
+// entry point.
+func TestWalkTrailingDotRootOID(t *testing.T) {
+	gs := newTestGoSNMP()
+	err := gs.Walk(".1.0.8802.1.1.2.1.3.7.", func(pdu SnmpPDU) error { return nil })
+	require.ErrorContains(t, err, "trailing dot is not allowed")
+}
 
 func TestOidCompare(t *testing.T) {
 	tests := []struct {
