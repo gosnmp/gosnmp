@@ -320,6 +320,31 @@ func TestUnmarshalTruncatedUSMSequence(t *testing.T) {
 	}
 }
 
+func TestEncryptPacketDESPadding(t *testing.T) {
+	sp := &UsmSecurityParameters{
+		PrivacyProtocol:   DES,
+		PrivacyKey:        make([]byte, 16),
+		PrivacyParameters: make([]byte, 8),
+	}
+	tests := []struct {
+		name          string
+		plaintextLen  int
+		ciphertextLen int
+	}{
+		{"one octet short", 23, 24},
+		{"block aligned", 24, 24},
+		{"one octet over", 25, 32},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			encrypted, err := sp.encryptPacket(make([]byte, tt.plaintextLen))
+			require.NoError(t, err)
+			// These ciphertexts have a two-octet BER OCTET STRING header.
+			require.Len(t, encrypted, 2+tt.ciphertextLen)
+		})
+	}
+}
+
 // TestDecryptPacketInvalidPrivacyParameters verifies that decryptPacket
 // returns an error rather than panicking or silently decrypting with a bad IV
 // when a received packet carries msgPrivacyParameters that are not exactly

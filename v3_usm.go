@@ -872,8 +872,10 @@ func (sp *UsmSecurityParameters) encryptPacket(scopedPdu []byte) ([]byte, error)
 		}
 		mode := cipher.NewCBCEncrypter(block, iv[:])
 
-		pad := make([]byte, des.BlockSize-len(scopedPdu)%des.BlockSize)
-		scopedPdu = append(scopedPdu, pad...)
+		// Pad the scoped PDU to a multiple of 8 bytes if needed (RFC 3414 §8.1.1.2).
+		if remainder := len(scopedPdu) % des.BlockSize; remainder != 0 {
+			scopedPdu = append(scopedPdu, make([]byte, des.BlockSize-remainder)...)
+		}
 
 		ciphertext := make([]byte, len(scopedPdu))
 		mode.CryptBlocks(ciphertext, scopedPdu)
