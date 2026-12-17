@@ -7,8 +7,11 @@
 package gosnmp
 
 import (
+	"bufio"
 	"bytes"
+	"context"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log"
@@ -1993,6 +1996,206 @@ func withUnconnectedSocket(t *testing.T, enable bool) {
 		t.Errorf("with unconnected socket enabled got unexpected error: %v", err)
 	} else if err == nil && !enable {
 		t.Errorf("with unconnected socket disabled didn't get an error")
+	}
+}
+
+// dialContextResponse decodes one request received by a test agent and
+// returns a GetResponse to it carrying .1.2 = 123.
+func dialContextResponse(t *testing.T, x *GoSNMP, req []byte) []byte {
+	var reqPkt SnmpPacket
+	cursor, err := x.unmarshalHeader(req, &reqPkt)
+	if err != nil {
+		t.Errorf("unmarshal request header: %s", err)
+		return nil
+	}
+	if err = x.unmarshalPayload(req, cursor, &reqPkt); err != nil {
+		t.Errorf("unmarshal request payload: %s", err)
+		return nil
+	}
+	rspPkt := x.mkSnmpPacket(GetResponse, []SnmpPDU{{Name: ".1.2", Type: Integer, Value: 123}}, 0, 0)
+	rspPkt.RequestID = reqPkt.RequestID
+	out, err := rspPkt.marshalMsg()
+	if err != nil {
+		t.Errorf("marshal response: %s", err)
+		return nil
+	}
+	return out
+}
+
+// TestConnect_DialContext_UDP checks that Connect and Get go through
+// DialContext: the target cannot resolve, so the Get only succeeds through
+// the hook.
+func TestConnect_DialContext_UDP(t *testing.T) {
+	srvr, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatalf("udp4 error listening: %s", err)
+	}
+	defer srvr.Close()
+
+	var gotNetwork, gotAddr string
+	var gotDeadline bool
+	x := &GoSNMP{
+		Target:    "agent.invalid",
+		Port:      161,
+		Version:   Version2c,
+		Community: "public",
+		Timeout:   2 * time.Second,
+		Retries:   1,
+		Logger:    NewLogger(log.New(io.Discard, "", 0)),
+		DialContext: func(ctx context.Context, network, address string) (net.Conn, error) {
+			gotNetwork, gotAddr = network, address
+			_, gotDeadline = ctx.Deadline()
+			var d net.Dialer
+			return d.DialContext(ctx, "udp4", srvr.LocalAddr().String())
+		},
+	}
+	if err = x.Connect(); err != nil {
+		t.Fatalf("Connect failed: %v", err)
+	}
+	defer x.Conn.Close()
+
+	assert.Equal(t, "udp", gotNetwork)
+	assert.Equal(t, "agent.invalid:161", gotAddr)
+	assert.True(t, gotDeadline, "DialContext context should carry a deadline from Timeout")
+
+	go func() {
+		buf := make([]byte, 1500)
+		for {
+			n, addr, err := srvr.ReadFrom(buf)
+			if err != nil {
+				return
+			}
+			if out := dialContextResponse(t, x, buf[:n]); out != nil {
+				_, _ = srvr.WriteTo(out, addr)
+			}
+		}
+	}()
+
+	result, err := x.Get([]string{".1.2"})
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+	if assert.Len(t, result.Variables, 1) {
+		assert.Equal(t, 123, result.Variables[0].Value)
+	}
+}
+
+// TestConnect_DialContext_TCPReconnect checks that the TCP reconnect after
+// the agent closes the connection also goes through DialContext.
+func TestConnect_DialContext_TCPReconnect(t *testing.T) {
+	ln, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("tcp4 error listening: %s", err)
+	}
+	defer ln.Close()
+
+	var dials int
+	x := &GoSNMP{
+		Target:    "agent.invalid",
+		Port:      161,
+		Transport: "tcp",
+		Version:   Version2c,
+		Community: "public",
+		Timeout:   2 * time.Second,
+		Retries:   1, // the reconnect uses one retry
+		Logger:    NewLogger(log.New(io.Discard, "", 0)),
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			dials++
+			var d net.Dialer
+			return d.DialContext(ctx, network, ln.Addr().String())
+		},
+	}
+	if err = x.Connect(); err != nil {
+		t.Fatalf("Connect failed: %v", err)
+	}
+	defer x.Conn.Close()
+
+	go func() {
+		// Close the first connection after its request, so the client sees
+		// EOF and reconnects; answer on the second.
+		for i := 0; ; i++ {
+			conn, err := ln.Accept()
+			if err != nil {
+				return
+			}
+			req, err := readBERMessage(bufio.NewReader(conn))
+			if err != nil || i == 0 {
+				conn.Close()
+				continue
+			}
+			if out := dialContextResponse(t, x, req); out != nil {
+				_, _ = conn.Write(out)
+			}
+			// Keep the connection open until the client is done.
+			_, _ = conn.Read(make([]byte, 1))
+			conn.Close()
+		}
+	}()
+
+	result, err := x.Get([]string{".1.2"})
+	if err != nil {
+		t.Fatalf("Get failed: %v", err)
+	}
+	assert.Equal(t, 2, dials, "Connect and the reconnect should both dial through DialContext")
+	if assert.Len(t, result.Variables, 1) {
+		assert.Equal(t, 123, result.Variables[0].Value)
+	}
+}
+
+// TestConnect_DialContext_Errors checks that Connect reports a failed hook
+// and refuses UseUnconnectedUDPSocket, which the hook cannot honour.
+func TestConnect_DialContext_Errors(t *testing.T) {
+	errDial := errors.New("dial failed")
+	tests := []struct {
+		name       string
+		dial       func(context.Context, string, string) (net.Conn, error)
+		unconnUDP  bool
+		wantErrIs  error
+		wantErrMsg string
+	}{
+		{
+			name:      "hook error",
+			dial:      func(context.Context, string, string) (net.Conn, error) { return nil, errDial },
+			wantErrIs: errDial,
+		},
+		{
+			name:       "nil conn",
+			dial:       func(context.Context, string, string) (net.Conn, error) { return nil, nil },
+			wantErrMsg: "nil connection",
+		},
+		{
+			name: "unconnected UDP socket",
+			dial: func(context.Context, string, string) (net.Conn, error) {
+				t.Error("DialContext called despite UseUnconnectedUDPSocket")
+				return nil, errDial
+			},
+			unconnUDP:  true,
+			wantErrMsg: "UseUnconnectedUDPSocket",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			x := &GoSNMP{
+				Target:                  "agent.invalid",
+				Port:                    161,
+				Version:                 Version2c,
+				Community:               "public",
+				Logger:                  NewLogger(log.New(io.Discard, "", 0)),
+				DialContext:             tt.dial,
+				UseUnconnectedUDPSocket: tt.unconnUDP,
+			}
+			err := x.Connect()
+			if !assert.Error(t, err) {
+				return
+			}
+			if tt.wantErrIs != nil {
+				assert.ErrorIs(t, err, tt.wantErrIs)
+			}
+			if tt.wantErrMsg != "" {
+				assert.Contains(t, err.Error(), tt.wantErrMsg)
+			}
+			assert.Nil(t, x.Conn, "Conn should stay nil after a failed Connect")
+		})
 	}
 }
 
