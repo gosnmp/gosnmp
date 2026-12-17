@@ -11,6 +11,7 @@ package gosnmp
 import (
 	"context"
 	"crypto/rand"
+	"errors"
 	"fmt"
 	"math"
 	"math/big"
@@ -130,6 +131,13 @@ type GoSNMP struct {
 	// If the port parameter is empty or "0", as in
 	// "127.0.0.1:" or "[::1]:0", a port number is automatically (random) chosen.
 	LocalAddr string
+
+	// DialContext, if set, opens the connection in place of the built-in
+	// net.Dialer, for example to reach the agent through a proxy or a
+	// userspace network stack. It is called with Context, Transport and
+	// "Target:Port"; Timeout, if set, bounds the call. LocalAddr and Control
+	// are not used, and it cannot be combined with UseUnconnectedUDPSocket.
+	DialContext func(ctx context.Context, network, address string) (net.Conn, error)
 
 	// netsnmp has '-C APPOPTS - set various application specific behaviours'
 	//
@@ -385,6 +393,10 @@ func (x *GoSNMP) netConnect() error {
 	var localAddr net.Addr
 	addr := net.JoinHostPort(x.Target, strconv.Itoa(int(x.Port)))
 
+	if x.DialContext != nil {
+		return x.dialHook(addr)
+	}
+
 	switch x.Transport {
 	case "udp", "udp4", "udp6":
 		if localAddr, err = net.ResolveUDPAddr(x.Transport, x.LocalAddr); err != nil {
@@ -412,6 +424,28 @@ func (x *GoSNMP) netConnect() error {
 	dialer := net.Dialer{Timeout: x.Timeout, LocalAddr: localAddr, Control: x.Control}
 	x.Conn, err = dialer.DialContext(x.Context, x.Transport, addr)
 	return err
+}
+
+// dialHook opens x.Conn with the caller's DialContext.
+func (x *GoSNMP) dialHook(addr string) error {
+	if x.UseUnconnectedUDPSocket {
+		return errors.New("DialContext cannot be combined with UseUnconnectedUDPSocket")
+	}
+	ctx := x.Context
+	if x.Timeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, x.Timeout)
+		defer cancel()
+	}
+	conn, err := x.DialContext(ctx, x.Transport, addr)
+	if err != nil {
+		return err
+	}
+	if conn == nil {
+		return errors.New("DialContext returned a nil connection")
+	}
+	x.Conn = conn
+	return nil
 }
 
 func (x *GoSNMP) validateParameters() error {
