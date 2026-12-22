@@ -607,7 +607,34 @@ func (x *GoSNMP) SnmpDecodePacket(resp []byte) (*SnmpPacket, error) {
 		return result, err
 	}
 
+	discoveryProbe := false
 	if result.Version == Version3 {
+		// USM is the only security model implemented, and the checks below
+		// only authenticate USM messages, so drop anything else
+		// (RFC3412 7.2 step 4).
+		if result.SecurityModel != UserSecurityModel {
+			return result, fmt.Errorf("unsupported security model %d", result.SecurityModel)
+		}
+		discoveryProbe = isDiscoveryProbe(result)
+		// When the caller configured an authenticated user, the packet must
+		// not be able to skip HMAC verification by clearing its own
+		// msgFlags, naming another user, or carrying a wrong digest.
+		// Engine discovery requests are checked once the payload is parsed.
+		if usm, ok := x.SecurityParameters.(*UsmSecurityParameters); ok && usm != nil && !discoveryProbe {
+			if err = usm.checkAuthenticated(result.MsgFlags); err != nil {
+				return result, err
+			}
+			if result.MsgFlags&AuthNoPriv > 0 {
+				var authentic bool
+				authentic, err = x.SecurityParameters.isAuthentic(resp, result)
+				if err != nil {
+					return result, err
+				}
+				if !authentic {
+					return result, fmt.Errorf("incoming packet is not authentic, discarding")
+				}
+			}
+		}
 		resp, cursor, err = x.decryptPacket(resp, cursor, result)
 		if err != nil {
 			return result, err
@@ -620,6 +647,9 @@ func (x *GoSNMP) SnmpDecodePacket(resp []byte) (*SnmpPacket, error) {
 		return result, err
 	}
 
+	if discoveryProbe && !isEngineDiscoveryRequest(result) {
+		return result, fmt.Errorf("unauthenticated message is not an engine discovery request")
+	}
 	return result, nil
 }
 
