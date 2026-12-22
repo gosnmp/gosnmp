@@ -388,6 +388,36 @@ func TestUnmarshalTrapRejectsDowngrade(t *testing.T) {
 	require.Nil(t, res)
 }
 
+// TestSnmpDecodePacketRejectsUnauthenticated checks that the public decode
+// entry point verifies USM authentication when an authenticated user is
+// configured, instead of returning the payload of a forged packet.
+func TestSnmpDecodePacketRejectsUnauthenticated(t *testing.T) {
+	newReceiver := func() *GoSNMP {
+		gs := newTestGoSNMP()
+		gs.Version = Version3
+		gs.MsgFlags = AuthNoPriv
+		gs.SecurityModel = UserSecurityModel
+		gs.SecurityParameters = secParamsList[0].Copy() // myuser, MD5
+		return gs
+	}
+
+	res, err := newReceiver().SnmpDecodePacket(genericV3Trap())
+	require.NoError(t, err)
+	require.Equal(t, uint32(957979745), res.RequestID)
+
+	tampered := genericV3Trap()
+	tampered[len(tampered)-1] ^= 0x01
+	_, err = newReceiver().SnmpDecodePacket(tampered)
+	require.ErrorContains(t, err, "not authentic")
+
+	downgraded := genericV3Trap()
+	const msgFlagsOffset = 21
+	require.Equal(t, byte(AuthNoPriv), downgraded[msgFlagsOffset])
+	downgraded[msgFlagsOffset] = byte(NoAuthNoPriv)
+	_, err = newReceiver().SnmpDecodePacket(downgraded)
+	require.ErrorContains(t, err, "requires authentication")
+}
+
 // TestUnmarshalTrapRejectsUnknownSecurityModel checks that a v3 trap cannot
 // skip authentication by claiming a security model other than USM.
 func TestUnmarshalTrapRejectsUnknownSecurityModel(t *testing.T) {
