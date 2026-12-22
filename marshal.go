@@ -1368,7 +1368,16 @@ func (x *GoSNMP) receive() ([]byte, error) {
 // then exactly the announced number of bytes, so no bytes of a following
 // message are consumed.
 func (x *GoSNMP) receiveStream() ([]byte, error) {
-	return readStreamMessage(x.Conn, x.rxBuf[:])
+	frame, err := readStreamMessage(x.Conn, x.rxBuf[:])
+	if err != nil {
+		return nil, err
+	}
+	// Decoded values such as OctetString may retain subslices of frame.
+	// Copy each completed frame into exact-length storage before decoding so
+	// later reads can reuse x.rxBuf without changing returned packets.
+	resp := make([]byte, len(frame))
+	copy(resp, frame)
+	return resp, nil
 }
 
 // readStreamMessage reads exactly one SNMP message from r into buf.

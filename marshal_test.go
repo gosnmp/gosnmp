@@ -2678,7 +2678,8 @@ func TestSendOneRequest_TCP_SegmentedResponse(t *testing.T) {
 
 // TestReceive_TCP_Framing checks that receive() returns exactly one SNMP
 // message per call on a stream transport, both when a message is split over
-// several reads and when several messages arrive in a single read.
+// several reads and when several messages arrive in a single read. Returned
+// messages must remain unchanged after later reads.
 func TestReceive_TCP_Framing(t *testing.T) {
 	client, server := net.Pipe()
 	defer client.Close()
@@ -2715,13 +2716,89 @@ func TestReceive_TCP_Framing(t *testing.T) {
 		_, _ = server.Write(append(append([]byte{}, msgs[1]...), msgs[2]...))
 	}()
 
-	for i, want := range msgs {
-		got, err := x.receive()
+	got := make([][]byte, len(msgs))
+	for i := range msgs {
+		msg, err := x.receive()
 		if err != nil {
 			t.Fatalf("message %d: receive failed: %v", i, err)
 		}
-		if !bytes.Equal(got, want) {
-			t.Fatalf("message %d: got %d bytes, want %d bytes", i, len(got), len(want))
+		got[i] = msg
+	}
+	for i, want := range msgs {
+		if !bytes.Equal(got[i], want) {
+			t.Fatalf("message %d: got %d bytes, want %d bytes", i, len(got[i]), len(want))
 		}
+	}
+}
+
+func newOwnershipClient(t *testing.T, transport string) (*GoSNMP, net.Conn) {
+	t.Helper()
+	client, server := net.Pipe()
+	t.Cleanup(func() {
+		client.Close()
+		server.Close()
+	})
+	x := newTestGoSNMP()
+	x.Conn, x.Transport, x.rxBuf = client, transport, new([rxBufSize]byte)
+	x.Retries = 0
+	if err := x.validateParameters(); err != nil {
+		t.Fatal(err)
+	}
+	return x, server
+}
+
+const ownershipOID = ".1.3.6.1.2.1.1.5.0"
+
+func serveOwnershipResponses(server net.Conn, values []string) <-chan error {
+	done := make(chan error, 1)
+	go func() {
+		defer server.Close()
+		buf := make([]byte, 2048)
+		var err error
+		for i := 0; err == nil && i < len(values); i++ {
+			var n int
+			n, err = server.Read(buf)
+			if err != nil {
+				break
+			}
+			decoder := newTestGoSNMP()
+			var req *SnmpPacket
+			if req, err = decoder.SnmpDecodePacket(buf[:n]); err != nil {
+				break
+			}
+			req.PDUType = GetResponse
+			req.Variables = []SnmpPDU{{Name: ownershipOID, Type: OctetString, Value: []byte(values[i])}}
+			var resp []byte
+			if resp, err = req.MarshalMsg(); err == nil {
+				_, err = server.Write(resp)
+			}
+		}
+		done <- err
+	}()
+	return done
+}
+
+func TestGetResponseOwnership(t *testing.T) {
+	values := []string{"alpha", "bravo-with-longer-payload"}
+	for _, transport := range []string{"udp", "tcp"} {
+		t.Run(transport, func(t *testing.T) {
+			x, server := newOwnershipClient(t, transport)
+			done := serveOwnershipResponses(server, values)
+			packets := make([]*SnmpPacket, len(values))
+			for i := range values {
+				var err error
+				if packets[i], err = x.Get([]string{ownershipOID}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := <-done; err != nil {
+				t.Fatal(err)
+			}
+			for i, packet := range packets {
+				if got := string(packet.Variables[0].Value.([]byte)); got != values[i] {
+					t.Fatalf("Get %d value = %q, want %q", i, got, values[i])
+				}
+			}
+		})
 	}
 }
