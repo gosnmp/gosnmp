@@ -524,6 +524,15 @@ func (x *GoSNMP) getTrapIdentifier(trap []byte) (string, error) {
 	// Initialize a packet with no auth/priv to unmarshal ID/key for security parameters to use
 	packet := new(SnmpPacket)
 	_, err := x.unmarshalHeader(trap, packet)
+	// The security parameters are only parsed once the v3 header is complete, so
+	// a malformed trap leaves them nil. Calling getIdentifier on the nil
+	// interface would panic, so report the unmarshalling error instead.
+	if packet.SecurityParameters == nil {
+		if err == nil {
+			err = errors.New("trap has no security parameters")
+		}
+		return "", err
+	}
 	// Return err if no identifier was able to be parsed after unmarshaling
 	if err != nil && packet.SecurityParameters.getIdentifier() == "" {
 		return "", err

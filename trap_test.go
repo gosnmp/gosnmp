@@ -265,6 +265,31 @@ SANITY:
 	}
 }
 
+// TestUnmarshalTrapMalformedV3WithSecurityTable checks that a malformed v3
+// trap is rejected instead of panicking when a trap security parameters table
+// is configured. The v3 security parameters are only parsed once the v3 header
+// is complete, so a truncated header leaves them nil.
+func TestUnmarshalTrapMalformedV3WithSecurityTable(t *testing.T) {
+	gs := newTestGoSNMP()
+	tbl := NewSnmpV3SecurityParametersTable(gs.Logger)
+	require.NoError(t, tbl.Add("testuser", &UsmSecurityParameters{
+		UserName:                 "testuser",
+		AuthenticationProtocol:   MD5,
+		AuthenticationPassphrase: "password1",
+		PrivacyProtocol:          NoPriv,
+		PrivacyPassphrase:        "password1",
+		Logger:                   gs.Logger,
+	}))
+	gs.SetTrapSecurityParametersTable(tbl)
+
+	// SEQUENCE (length 4), INTEGER 3 (version 3), then 0x05 where the v3
+	// message header must start.
+	trap := []byte{0x30, 0x04, 0x02, 0x01, 0x03, 0x05}
+
+	_, err := gs.UnmarshalTrap(trap, false)
+	require.Error(t, err, "UnmarshalTrap() should return an error, not panic")
+}
+
 // TestUnmarshalTrapShortAuthParams checks that an authenticated v3 message
 // whose msgAuthenticationParameters is shorter than the configured MAC is
 // rejected instead of panicking while the MAC is blanked for verification.
