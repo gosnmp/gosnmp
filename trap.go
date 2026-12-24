@@ -168,7 +168,7 @@ func NewTrapListener() *TrapListener {
 	tl := &TrapListener{
 		finish:       0,
 		buffSize:     4096,
-		done:         make(chan bool),
+		done:         make(chan bool, 1), // Buffered so a listener that stops itself never blocks on it.
 		listening:    make(chan bool, 1), // Buffered because one doesn't have to block on it.
 		CloseTimeout: defaultCloseTimeout,
 	}
@@ -247,13 +247,22 @@ func (t *TrapListener) listenUDP(addr string) error {
 	if err != nil {
 		return err
 	}
-	t.conn, err = net.ListenUDP(udp, udpAddr)
+	conn, err := net.ListenUDP(udp, udpAddr)
 	if err != nil {
 		return err
 	}
-	t.listenCloser = t.conn
+	defer conn.Close()
 
-	defer t.conn.Close()
+	t.Lock()
+	t.conn = conn
+	t.listenCloser = conn
+	closed := atomic.LoadInt32(&t.finish) == 1
+	t.Unlock()
+	if closed {
+		// Close() ran before there was a socket for it to close.
+		t.done <- true
+		return nil
+	}
 
 	// Mark that we are listening now.
 	t.listening <- true
@@ -414,7 +423,17 @@ func (t *TrapListener) listenTCP(addr string) error {
 	if err != nil {
 		return err
 	}
+	defer l.Close()
+
+	t.Lock()
 	t.listenCloser = l
+	closed := atomic.LoadInt32(&t.finish) == 1
+	t.Unlock()
+	if closed {
+		// Close() ran before there was a socket for it to close.
+		t.done <- true
+		return nil
+	}
 
 	// Mark that we are listening now.
 	t.listening <- true
