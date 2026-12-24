@@ -5,7 +5,7 @@
 package gosnmp
 
 import (
-	"crypto/sha1"
+	"crypto/sha256"
 	"encoding/hex"
 	"hash"
 	"io"
@@ -476,7 +476,7 @@ func (h *pausingHash) Write(p []byte) (int, error) {
 func TestCachedPasswordToKeyCachingDisabledDuringDerivation(t *testing.T) {
 	PasswordCaching(true)
 
-	h := &pausingHash{Hash: sha1.New(), started: make(chan struct{}), release: make(chan struct{})}
+	h := &pausingHash{Hash: sha256.New(), started: make(chan struct{}), release: make(chan struct{})}
 	done := make(chan any, 1)
 	go func() {
 		defer func() { done <- recover() }()
