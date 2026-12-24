@@ -491,7 +491,10 @@ func cachedPasswordToKey(hash hash.Hash, cacheKey, password string) ([]byte, err
 
 	if !cacheDisable {
 		passwordKeyHashMutex.Lock()
-		passwordKeyHashCache[cacheKey] = hashed
+		// PasswordCaching(false) may have dropped the cache while hashing.
+		if passwordKeyHashCache != nil {
+			passwordKeyHashCache[cacheKey] = hashed
+		}
 		passwordKeyHashMutex.Unlock()
 	}
 

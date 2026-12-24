@@ -5,7 +5,9 @@
 package gosnmp
 
 import (
+	"crypto/sha1"
 	"encoding/hex"
+	"hash"
 	"io"
 	"log"
 	"testing"
@@ -449,4 +451,48 @@ func TestUnmarshalShortAuthParametersNoPanic(t *testing.T) {
 
 	_, err := sp.unmarshal(AuthNoPriv, packet, 0)
 	require.EqualError(t, err, "error parsing SNMPv3 User Security Model: msgAuthenticationParameters length 6 does not match MD5")
+}
+
+// pausingHash blocks on its first Write until released, which holds
+// cachedPasswordToKey in the middle of the passphrase derivation.
+type pausingHash struct {
+	hash.Hash
+	started chan struct{}
+	release chan struct{}
+	paused  bool
+}
+
+func (h *pausingHash) Write(p []byte) (int, error) {
+	if !h.paused {
+		h.paused = true
+		close(h.started)
+		<-h.release
+	}
+	return h.Hash.Write(p)
+}
+
+// PasswordCaching(false) drops the cache while a derivation is in flight. The
+// derivation must not store its result in the dropped (nil) map.
+func TestCachedPasswordToKeyCachingDisabledDuringDerivation(t *testing.T) {
+	PasswordCaching(true)
+
+	h := &pausingHash{Hash: sha1.New(), started: make(chan struct{}), release: make(chan struct{})}
+	done := make(chan any, 1)
+	go func() {
+		defer func() { done <- recover() }()
+		if _, err := cachedPasswordToKey(h, "cache-disabled-during-derivation", "maplesyrup"); err != nil {
+			t.Error(err)
+		}
+	}()
+
+	<-h.started
+	PasswordCaching(false)
+	close(h.release)
+
+	// On a panic the cache mutex is left locked, so don't call PasswordCaching
+	// again.
+	if r := <-done; r != nil {
+		t.Fatalf("cachedPasswordToKey panicked: %v", r)
+	}
+	PasswordCaching(true)
 }
