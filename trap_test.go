@@ -1763,3 +1763,75 @@ func TestUnmarshalTrapRejectsDiscoveryShapedNotification(t *testing.T) {
 		})
 	}
 }
+
+// A Close() that runs before Listen() has created its socket has nothing to
+// close. Listen() must then return, and release the address, instead of
+// waiting for a Close() that already returned.
+func TestTrapListenerCloseBeforeListen(t *testing.T) {
+	for _, proto := range []string{udp, tcp} {
+		t.Run(proto, func(t *testing.T) {
+			addr := freeLoopbackAddr(t, proto)
+
+			tl := NewTrapListener()
+			tl.Params = &GoSNMP{Version: Version2c, Logger: NewLogger(log.New(io.Discard, "", 0))}
+			tl.Close()
+
+			errCh := make(chan error, 1)
+			go func() { errCh <- tl.Listen(proto + "://" + addr) }()
+			select {
+			case err := <-errCh:
+				require.NoError(t, err)
+			case <-time.After(5 * time.Second):
+				t.Fatal("Listen did not return after Close")
+			}
+
+			// The address must be free again.
+			if proto == udp {
+				c, err := net.ListenPacket(udp, addr)
+				require.NoError(t, err)
+				require.NoError(t, c.Close())
+			} else {
+				l, err := net.Listen(tcp, addr)
+				require.NoError(t, err)
+				require.NoError(t, l.Close())
+			}
+		})
+	}
+}
+
+// Close() racing the start of Listen() must not hang Listen() or race on the
+// listener's socket. Run with -race.
+func TestTrapListenerCloseDuringListenStartup(t *testing.T) {
+	for _, proto := range []string{udp, tcp} {
+		t.Run(proto, func(t *testing.T) {
+			for range 50 {
+				addr := freeLoopbackAddr(t, proto)
+				tl := NewTrapListener()
+				tl.Params = &GoSNMP{Version: Version2c, Logger: NewLogger(log.New(io.Discard, "", 0))}
+
+				errCh := make(chan error, 1)
+				go func() { errCh <- tl.Listen(proto + "://" + addr) }()
+				tl.Close()
+				select {
+				case <-errCh:
+				case <-time.After(5 * time.Second):
+					t.Fatal("Listen did not return after Close")
+				}
+			}
+		})
+	}
+}
+
+func freeLoopbackAddr(t *testing.T, proto string) string {
+	t.Helper()
+	if proto == udp {
+		c, err := net.ListenPacket(udp, "127.0.0.1:0")
+		require.NoError(t, err)
+		defer c.Close()
+		return c.LocalAddr().String()
+	}
+	l, err := net.Listen(tcp, "127.0.0.1:0")
+	require.NoError(t, err)
+	defer l.Close()
+	return l.Addr().String()
+}
