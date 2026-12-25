@@ -298,6 +298,7 @@ sendRetry:
 			resp, err = x.receive()
 			if err == io.EOF && strings.HasPrefix(x.Transport, tcp) {
 				x.Logger.Printf("ERROR: EOF. Performing reconnect")
+				_ = x.Close() // netConnect replaces x.Conn, so nobody else can close the old one
 				err = x.netConnect()
 				if err != nil {
 					return nil, err

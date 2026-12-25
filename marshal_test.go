@@ -1783,6 +1783,60 @@ func TestSendOneRequest_TCP_EOF_Reconnect(t *testing.T) {
 	}
 }
 
+type closeRecordingConn struct {
+	net.Conn
+	closed bool
+}
+
+func (c *closeRecordingConn) Close() error {
+	c.closed = true
+	return c.Conn.Close()
+}
+
+// The caller only sees the latest Conn, so a reconnect has to close the previous one.
+func TestSendOneRequest_TCP_EOF_Reconnect_ClosesPreviousConn(t *testing.T) {
+	listen, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("failed to set up test listener: %v", err)
+	}
+	defer listen.Close()
+
+	// Read the request on each connection, then close it to produce an EOF.
+	go func() {
+		for {
+			conn, err := listen.Accept()
+			if err != nil {
+				return
+			}
+			_, _ = conn.Read(make([]byte, 2048))
+			conn.Close()
+		}
+	}()
+
+	params := &GoSNMP{
+		Target:    "127.0.0.1",
+		Port:      uint16(listen.Addr().(*net.TCPAddr).Port),
+		Transport: "tcp",
+		Community: "public",
+		Version:   Version2c,
+		Timeout:   time.Second,
+		Retries:   1,
+		Logger:    NewLogger(log.New(io.Discard, "", 0)),
+	}
+	if err = params.Connect(); err != nil {
+		t.Fatalf("Connect failed: %v", err)
+	}
+	defer params.Close()
+	first := &closeRecordingConn{Conn: params.Conn}
+	params.Conn = first
+
+	_, err = params.Get([]string{".1.3.6.1.2.1.1.1.0"})
+
+	assert.ErrorIs(t, err, ErrMaxRetriesExceeded)
+	assert.NotEqual(t, net.Conn(first), params.Conn, "the client did not reconnect")
+	assert.True(t, first.closed, "the previous connection was not closed")
+}
+
 func TestSendOneRequest_MaxRetries_SentinelError(t *testing.T) {
 	listen, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {

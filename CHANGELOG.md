@@ -3,7 +3,7 @@
 * [CHANGE]
 * [FEATURE]
 * [ENHANCEMENT]
-* [BUGFIX]
+* [BUGFIX] Close the previous TCP connection when reconnecting after an EOF #666
 
 ## v1.47.0
 
