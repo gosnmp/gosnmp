@@ -240,6 +240,48 @@ SANITY:
 	}
 }
 
+// TestUnmarshalTrapCommunityMismatch checks that an SNMPv1 or SNMPv2c trap
+// whose community string differs from the configured community is rejected,
+// that the configured community is accepted, and that an empty configured
+// community keeps accepting any community.
+func TestUnmarshalTrapCommunityMismatch(t *testing.T) {
+	for _, version := range []SnmpVersion{Version1, Version2c} {
+		mkTrap := func(community string) []byte {
+			sender := &GoSNMP{Version: version, Community: community, Logger: NewLogger(log.New(io.Discard, "", 0))}
+			pduType := SNMPv2Trap
+			if version == Version1 {
+				pduType = Trap
+			}
+			packet := sender.mkSnmpPacket(pduType, []SnmpPDU{
+				{Name: "1.3.6.1.2.1.1.3.0", Type: TimeTicks, Value: uint32(12345)},
+				{Name: "1.3.6.1.6.3.1.1.4.1.0", Type: ObjectIdentifier, Value: "1.3.6.1.6.3.1.1.5.3"},
+			}, 0, 0)
+			if version == Version1 {
+				packet.Enterprise = "1.3.6.1.4.1.9999"
+				packet.AgentAddress = "127.0.0.1"
+				packet.GenericTrap = 2
+				packet.Timestamp = 12345
+			}
+			buf, err := packet.marshalMsg()
+			require.NoError(t, err)
+			return buf
+		}
+
+		receiver := &GoSNMP{Version: version, Community: "bobisgreat", Logger: NewLogger(log.New(io.Discard, "", 0))}
+		res, err := receiver.UnmarshalTrap(mkTrap("bobisgreat"), false)
+		require.NoError(t, err)
+		require.Equal(t, "bobisgreat", res.Community)
+
+		_, err = receiver.UnmarshalTrap(mkTrap("public"), false)
+		require.ErrorContains(t, err, "community string mismatch")
+
+		openReceiver := &GoSNMP{Version: version, Logger: NewLogger(log.New(io.Discard, "", 0))}
+		res, err = openReceiver.UnmarshalTrap(mkTrap("public"), false)
+		require.NoError(t, err)
+		require.Equal(t, "public", res.Community)
+	}
+}
+
 func TestUnmarshalTrapWithMultipleUsers(t *testing.T) {
 	usmMap := NewSnmpV3SecurityParametersTable(NewLogger(log.New(io.Discard, "", 0)))
 	for _, sp := range secParamsList {

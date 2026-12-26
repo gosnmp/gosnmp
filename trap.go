@@ -557,6 +557,19 @@ func (x *GoSNMP) unmarshalTrapBase(trap []byte, sp SnmpV3SecurityParameters, use
 		return nil, err
 	}
 
+	// SNMPv1 and SNMPv2c have no user authentication; the community string
+	// is the only credential on the wire. If the receiver configured one,
+	// a trap carrying a different community must not reach the handler.
+	// An empty configured community keeps the historical accept-all
+	// behaviour for receivers that intentionally take traps from devices
+	// with differing communities.
+	if (result.Version == Version1 || result.Version == Version2c) &&
+		x.Community != "" && result.Community != x.Community {
+		err = errors.New("UnmarshalTrap: community string mismatch")
+		x.Logger.Printf("UnmarshalTrap: %s", err)
+		return nil, err
+	}
+
 	// USM is the only security model implemented, and the checks below only
 	// authenticate USM messages, so drop anything else (RFC3412 7.2 step 4).
 	if result.Version == Version3 && result.SecurityModel != UserSecurityModel {
