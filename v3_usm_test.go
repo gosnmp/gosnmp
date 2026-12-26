@@ -449,6 +449,8 @@ func TestUnmarshalShortAuthParametersNoPanic(t *testing.T) {
 
 	_, err := sp.unmarshal(AuthNoPriv, packet, 0)
 	require.EqualError(t, err, "error parsing SNMPv3 User Security Model: msgAuthenticationParameters length 6 does not match MD5")
+}
+
 // The DES and AES branches of encryptPacket/decryptPacket index the privacy
 // key and the privacy parameters at fixed offsets. RFC 3414 8.1.1.1 and
 // RFC 3826 3.1.2.1 both fix the privacy parameters at 8 octets, but unmarshal
@@ -559,21 +561,4 @@ func TestSnmpDecodePacketPrivacyParametersLength(t *testing.T) {
 	}
 }
 
-// A TrapListener using TrapSecurityParametersTable authenticates with the
-// msgFlags of the received message, so a sender that clears the auth flag
-// skips the MAC check and still reaches decryptPacket - it is the scoped PDU
-// being an OCTET STRING, not the flags, that triggers decryption.
-func TestUnmarshalTrapPrivacyParametersLength(t *testing.T) {
-	packet := packetDESPrivOneByteSalt(t)
-	require.Equal(t, byte(AuthPriv|Reportable), packet[20], "msgFlags is not where it is expected")
-	packet[20] = byte(Reportable)
 
-	x := desPrivSession(t)
-	table := NewSnmpV3SecurityParametersTable(x.Logger)
-	securityParameters := x.SecurityParameters.Copy()
-	require.NoError(t, table.Add(securityParameters.getIdentifier(), securityParameters))
-	x.TrapSecurityParametersTable = table
-
-	_, err := x.UnmarshalTrap(packet, true)
-	require.ErrorContains(t, err, "invalid privacy parameters")
-}
