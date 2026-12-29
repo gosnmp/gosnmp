@@ -1024,18 +1024,18 @@ func (sp *UsmSecurityParameters) unmarshal(flags SnmpV3MsgFlags, packet []byte, 
 		return 0, errors.New("error parsing SNMPV3 User Security Model parameters: truncated packet")
 	}
 
-	rawMsgAuthoritativeEngineID, count, err := parseRawField(sp.Logger, packet[cursor:], "msgAuthoritativeEngineID")
+	authoritativeEngineID, count, err := parseStringField(sp.Logger, packet[cursor:], "msgAuthoritativeEngineID")
 	if err != nil {
 		return 0, fmt.Errorf("error parsing SNMPV3 User Security Model msgAuthoritativeEngineID: %w", err)
 	}
 	cursor += count
-	if AuthoritativeEngineID, ok := rawMsgAuthoritativeEngineID.(string); ok {
-		if sp.AuthoritativeEngineID != AuthoritativeEngineID {
-			sp.AuthoritativeEngineID = AuthoritativeEngineID
+	{
+		if sp.AuthoritativeEngineID != authoritativeEngineID {
+			sp.AuthoritativeEngineID = authoritativeEngineID
 			sp.SecretKey = nil
 			sp.PrivacyKey = nil
 
-			sp.Logger.Printf("Parsed authoritativeEngineID %0x", []byte(AuthoritativeEngineID))
+			sp.Logger.Printf("Parsed authoritativeEngineID %0x", []byte(authoritativeEngineID))
 			err = sp.initSecurityKeysNoLock()
 			if err != nil {
 				return 0, err
@@ -1043,44 +1043,36 @@ func (sp *UsmSecurityParameters) unmarshal(flags SnmpV3MsgFlags, packet []byte, 
 		}
 	}
 
-	rawMsgAuthoritativeEngineBoots, count, err := parseRawField(sp.Logger, packet[cursor:], "msgAuthoritativeEngineBoots")
+	authoritativeEngineBoots, count, err := parseIntField(sp.Logger, packet[cursor:], "msgAuthoritativeEngineBoots")
 	if err != nil {
 		return 0, fmt.Errorf("error parsing SNMPV3 User Security Model msgAuthoritativeEngineBoots: %w", err)
 	}
 	cursor += count
-	if AuthoritativeEngineBoots, ok := rawMsgAuthoritativeEngineBoots.(int); ok {
-		sp.AuthoritativeEngineBoots = uint32(AuthoritativeEngineBoots) //nolint:gosec
-		sp.Logger.Printf("Parsed authoritativeEngineBoots %d", AuthoritativeEngineBoots)
-	}
+	sp.AuthoritativeEngineBoots = uint32(authoritativeEngineBoots) //nolint:gosec
+	sp.Logger.Printf("Parsed authoritativeEngineBoots %d", authoritativeEngineBoots)
 
-	rawMsgAuthoritativeEngineTime, count, err := parseRawField(sp.Logger, packet[cursor:], "msgAuthoritativeEngineTime")
+	authoritativeEngineTime, count, err := parseIntField(sp.Logger, packet[cursor:], "msgAuthoritativeEngineTime")
 	if err != nil {
 		return 0, fmt.Errorf("error parsing SNMPV3 User Security Model msgAuthoritativeEngineTime: %w", err)
 	}
 	cursor += count
-	if AuthoritativeEngineTime, ok := rawMsgAuthoritativeEngineTime.(int); ok {
-		sp.AuthoritativeEngineTime = uint32(AuthoritativeEngineTime) //nolint:gosec
-		sp.Logger.Printf("Parsed authoritativeEngineTime %d", AuthoritativeEngineTime)
-	}
+	sp.AuthoritativeEngineTime = uint32(authoritativeEngineTime) //nolint:gosec
+	sp.Logger.Printf("Parsed authoritativeEngineTime %d", authoritativeEngineTime)
 
-	rawMsgUserName, count, err := parseRawField(sp.Logger, packet[cursor:], "msgUserName")
+	msgUserName, count, err := parseStringField(sp.Logger, packet[cursor:], "msgUserName")
 	if err != nil {
 		return 0, fmt.Errorf("error parsing SNMPV3 User Security Model msgUserName: %w", err)
 	}
 	cursor += count
-	if msgUserName, ok := rawMsgUserName.(string); ok {
-		sp.UserName = msgUserName
-		sp.Logger.Printf("Parsed userName %s", msgUserName)
-	}
+	sp.UserName = msgUserName
+	sp.Logger.Printf("Parsed userName %s", msgUserName)
 
-	rawMsgAuthParameters, count, err := parseRawField(sp.Logger, packet[cursor:], "msgAuthenticationParameters")
+	msgAuthenticationParameters, count, err := parseStringField(sp.Logger, packet[cursor:], "msgAuthenticationParameters")
 	if err != nil {
 		return 0, fmt.Errorf("error parsing SNMPV3 User Security Model msgAuthenticationParameters: %w", err)
 	}
-	if msgAuthenticationParameters, ok := rawMsgAuthParameters.(string); ok {
-		sp.AuthenticationParameters = msgAuthenticationParameters
-		sp.Logger.Printf("Parsed authenticationParameters %s", msgAuthenticationParameters)
-	}
+	sp.AuthenticationParameters = msgAuthenticationParameters
+	sp.Logger.Printf("Parsed authenticationParameters %s", msgAuthenticationParameters)
 	// blank msgAuthenticationParameters to prepare for authentication check later
 	if flags&AuthNoPriv > 0 {
 		// In case if the authentication protocol is not configured or set to NoAuth, then the packet cannot
@@ -1099,19 +1091,15 @@ func (sp *UsmSecurityParameters) unmarshal(flags SnmpV3MsgFlags, packet []byte, 
 	}
 	cursor += count
 
-	rawMsgPrivacyParameters, count, err := parseRawField(sp.Logger, packet[cursor:], "msgPrivacyParameters")
+	msgPrivacyParameters, count, err := parseStringField(sp.Logger, packet[cursor:], "msgPrivacyParameters")
 	if err != nil {
 		return 0, fmt.Errorf("error parsing SNMPV3 User Security Model msgPrivacyParameters: %w", err)
 	}
 	cursor += count
-	if msgPrivacyParameters, ok := rawMsgPrivacyParameters.(string); ok {
-		sp.PrivacyParameters = []byte(msgPrivacyParameters)
-		sp.Logger.Printf("Parsed privacyParameters %s", msgPrivacyParameters)
-		if flags&AuthPriv >= AuthPriv {
-			if sp.PrivacyProtocol <= NoPriv {
-				return 0, errors.New("error parsing SNMPv3 User Security Model: privacy parameters are not configured to parse incoming encrypted message")
-			}
-		}
+	sp.PrivacyParameters = []byte(msgPrivacyParameters)
+	sp.Logger.Printf("Parsed privacyParameters %s", msgPrivacyParameters)
+	if flags&AuthPriv >= AuthPriv && sp.PrivacyProtocol <= NoPriv {
+		return 0, errors.New("error parsing SNMPv3 User Security Model: privacy parameters are not configured to parse incoming encrypted message")
 	}
 
 	return cursor, nil

@@ -117,13 +117,9 @@ func (x *GoSNMP) decodeValue(data []byte, retVal *variable) error {
 	case ObjectIdentifier:
 		// 0x06
 		x.Logger.Print("decodeValue: type is ObjectIdentifier")
-		rawOid, _, err := parseRawField(x.Logger, data, "OID")
+		oid, _, err := parseOIDField(x.Logger, data, "OID")
 		if err != nil {
 			return fmt.Errorf("error parsing OID Value: %w", err)
-		}
-		oid, ok := rawOid.(string)
-		if !ok {
-			return fmt.Errorf("unable to type assert rawOid |%v| to string", rawOid)
 		}
 		retVal.Type = ObjectIdentifier
 		retVal.Value = oid
@@ -811,6 +807,90 @@ func parseRawField(logger Logger, data []byte, msg string) (any, int, error) {
 	}
 
 	return nil, 0, fmt.Errorf("unknown field type: %x", data[0])
+}
+
+// The typed field parsers below wrap parseRawField and additionally require
+// the BER tag the SNMP message format assigns to the field. parseRawField
+// returns a Go value whose type depends on the tag, and callers that used a
+// bare type assertion silently kept the zero value when a peer sent a field
+// with the wrong tag: an OCTET STRING version decoded as Version1, an
+// INTEGER community as "", an OCTET STRING request-id as 0, and so on.
+// Checking the tag (not just the Go type, since OCTET STRING, OBJECT
+// IDENTIFIER and IpAddress all decode to string) makes such packets an
+// error instead of a silently rewritten message.
+func parseTypedField(logger Logger, data []byte, msg string, want Asn1BER) (any, int, error) {
+	if len(data) == 0 {
+		return nil, 0, fmt.Errorf("empty data passed to parseRawField")
+	}
+	if Asn1BER(data[0]) != want {
+		return nil, 0, fmt.Errorf("%s field has BER type %#x, expected %#x", msg, data[0], byte(want))
+	}
+	return parseRawField(logger, data, msg)
+}
+
+func parseIntField(logger Logger, data []byte, msg string) (int, int, error) {
+	raw, count, err := parseTypedField(logger, data, msg, Integer)
+	if err != nil {
+		return 0, 0, err
+	}
+	v, ok := raw.(int)
+	if !ok {
+		return 0, 0, fmt.Errorf("%s field did not decode as an integer", msg)
+	}
+	return v, count, nil
+}
+
+func parseStringField(logger Logger, data []byte, msg string) (string, int, error) {
+	raw, count, err := parseTypedField(logger, data, msg, OctetString)
+	if err != nil {
+		return "", 0, err
+	}
+	v, ok := raw.(string)
+	if !ok {
+		return "", 0, fmt.Errorf("%s field did not decode as an octet string", msg)
+	}
+	return v, count, nil
+}
+
+func parseOIDField(logger Logger, data []byte, msg string) (string, int, error) {
+	raw, count, err := parseTypedField(logger, data, msg, ObjectIdentifier)
+	if err != nil {
+		return "", 0, err
+	}
+	v, ok := raw.(string)
+	if !ok {
+		return "", 0, fmt.Errorf("%s field did not decode as an object identifier", msg)
+	}
+	return v, count, nil
+}
+
+// parseIPAddressField accepts the zero-length IpAddress some buggy devices
+// send (parseRawField decodes it as nil), returning "" for it.
+func parseIPAddressField(logger Logger, data []byte, msg string) (string, int, error) {
+	raw, count, err := parseTypedField(logger, data, msg, IPAddress)
+	if err != nil {
+		return "", 0, err
+	}
+	if raw == nil {
+		return "", count, nil
+	}
+	v, ok := raw.(string)
+	if !ok {
+		return "", 0, fmt.Errorf("%s field did not decode as an IP address", msg)
+	}
+	return v, count, nil
+}
+
+func parseTimeTicksField(logger Logger, data []byte, msg string) (uint, int, error) {
+	raw, count, err := parseTypedField(logger, data, msg, TimeTicks)
+	if err != nil {
+		return 0, 0, err
+	}
+	v, ok := raw.(uint)
+	if !ok {
+		return 0, 0, fmt.Errorf("%s field did not decode as TimeTicks", msg)
+	}
+	return v, count, nil
 }
 
 // parseUint64 treats the given bytes as a big-endian, unsigned integer and returns

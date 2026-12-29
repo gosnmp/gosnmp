@@ -399,7 +399,7 @@ func (x *GoSNMP) unmarshalV3Header(packet []byte,
 		return 0, errors.New("error parsing SNMPV3 message ID: truncted packet")
 	}
 
-	rawMsgID, count, err := parseRawField(x.Logger, packet[cursor:], "msgID")
+	msgID, count, err := parseIntField(x.Logger, packet[cursor:], "msgID")
 	if err != nil {
 		return 0, fmt.Errorf("error parsing SNMPV3 message ID: %w", err)
 	}
@@ -408,12 +408,10 @@ func (x *GoSNMP) unmarshalV3Header(packet []byte,
 		return 0, errors.New("error parsing SNMPV3 message ID: truncted packet")
 	}
 
-	if MsgID, ok := rawMsgID.(int); ok {
-		response.MsgID = uint32(MsgID) //nolint:gosec
-		x.Logger.Printf("Parsed message ID %d", MsgID)
-	}
+	response.MsgID = uint32(msgID) //nolint:gosec
+	x.Logger.Printf("Parsed message ID %d", msgID)
 
-	rawMsgMaxSize, count, err := parseRawField(x.Logger, packet[cursor:], "msgMaxSize")
+	msgMaxSize, count, err := parseIntField(x.Logger, packet[cursor:], "msgMaxSize")
 	if err != nil {
 		return 0, fmt.Errorf("error parsing SNMPV3 msgMaxSize: %w", err)
 	}
@@ -422,12 +420,10 @@ func (x *GoSNMP) unmarshalV3Header(packet []byte,
 		return 0, errors.New("error parsing SNMPV3 message ID: truncted packet")
 	}
 
-	if MsgMaxSize, ok := rawMsgMaxSize.(int); ok {
-		response.MsgMaxSize = uint32(MsgMaxSize) //nolint:gosec
-		x.Logger.Printf("Parsed message max size %d", MsgMaxSize)
-	}
+	response.MsgMaxSize = uint32(msgMaxSize) //nolint:gosec
+	x.Logger.Printf("Parsed message max size %d", msgMaxSize)
 
-	rawMsgFlags, count, err := parseRawField(x.Logger, packet[cursor:], "msgFlags")
+	msgFlags, count, err := parseStringField(x.Logger, packet[cursor:], "msgFlags")
 	if err != nil {
 		return 0, fmt.Errorf("error parsing SNMPV3 msgFlags: %w", err)
 	}
@@ -436,12 +432,13 @@ func (x *GoSNMP) unmarshalV3Header(packet []byte,
 		return 0, errors.New("error parsing SNMPV3 message ID: truncted packet")
 	}
 
-	if MsgFlags, ok := rawMsgFlags.(string); ok && len(MsgFlags) > 0 {
-		response.MsgFlags = SnmpV3MsgFlags(MsgFlags[0])
-		x.Logger.Printf("parsed msg flags %s", MsgFlags)
+	if len(msgFlags) != 1 {
+		return 0, fmt.Errorf("error parsing SNMPV3 msgFlags: length %d, expected 1", len(msgFlags))
 	}
+	response.MsgFlags = SnmpV3MsgFlags(msgFlags[0])
+	x.Logger.Printf("parsed msg flags %s", msgFlags)
 
-	rawSecModel, count, err := parseRawField(x.Logger, packet[cursor:], "msgSecurityModel")
+	secModel, count, err := parseIntField(x.Logger, packet[cursor:], "msgSecurityModel")
 	if err != nil {
 		return 0, fmt.Errorf("error parsing SNMPV3 msgSecModel: %w", err)
 	}
@@ -450,10 +447,8 @@ func (x *GoSNMP) unmarshalV3Header(packet []byte,
 		return 0, errors.New("error parsing SNMPV3 message ID: truncted packet")
 	}
 
-	if SecModel, ok := rawSecModel.(int); ok {
-		response.SecurityModel = SnmpV3SecurityModel(SecModel) //nolint:gosec
-		x.Logger.Printf("Parsed security model %d", SecModel)
-	}
+	response.SecurityModel = SnmpV3SecurityModel(secModel) //nolint:gosec
+	x.Logger.Printf("Parsed security model %d", secModel)
 
 	if PDUType(packet[cursor]) != PDUType(OctetString) {
 		return 0, errors.New("invalid SNMPV3 Security Parameters")
@@ -515,7 +510,7 @@ func (x *GoSNMP) decryptPacket(packet []byte, cursor int, response *SnmpPacket) 
 			return nil, 0, errors.New("error parsing SNMPV3: truncated packet")
 		}
 
-		rawContextEngineID, count, err := parseRawField(x.Logger, packet[cursor:], "contextEngineID")
+		contextEngineID, count, err := parseStringField(x.Logger, packet[cursor:], "contextEngineID")
 		if err != nil {
 			return nil, 0, fmt.Errorf("error parsing SNMPV3 contextEngineID: %w", err)
 		}
@@ -524,11 +519,9 @@ func (x *GoSNMP) decryptPacket(packet []byte, cursor int, response *SnmpPacket) 
 			return nil, 0, errors.New("error parsing SNMPV3: truncated packet")
 		}
 
-		if contextEngineID, ok := rawContextEngineID.(string); ok {
-			response.ContextEngineID = contextEngineID
-			x.Logger.Printf("Parsed contextEngineID %s", contextEngineID)
-		}
-		rawContextName, count, err := parseRawField(x.Logger, packet[cursor:], "contextName")
+		response.ContextEngineID = contextEngineID
+		x.Logger.Printf("Parsed contextEngineID %s", contextEngineID)
+		contextName, count, err := parseStringField(x.Logger, packet[cursor:], "contextName")
 		if err != nil {
 			return nil, 0, fmt.Errorf("error parsing SNMPV3 contextName: %w", err)
 		}
@@ -537,10 +530,8 @@ func (x *GoSNMP) decryptPacket(packet []byte, cursor int, response *SnmpPacket) 
 			return nil, 0, errors.New("error parsing SNMPV3: truncated packet")
 		}
 
-		if contextName, ok := rawContextName.(string); ok {
-			response.ContextName = contextName
-			x.Logger.Printf("Parsed contextName %s", contextName)
-		}
+		response.ContextName = contextName
+		x.Logger.Printf("Parsed contextName %s", contextName)
 
 	default:
 		return nil, 0, errors.New("error parsing SNMPV3 scoped PDU")

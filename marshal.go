@@ -972,7 +972,7 @@ func (x *GoSNMP) unmarshalVersionFromHeader(packet []byte, response *SnmpPacket)
 	x.Logger.Printf("Packet sanity verified, we got all the bytes (%d)", length)
 
 	// Parse SNMP Version
-	rawVersion, count, err := parseRawField(x.Logger, packet[cursor:], "version")
+	version, count, err := parseIntField(x.Logger, packet[cursor:], "version")
 	if err != nil {
 		return 0, 0, fmt.Errorf("error parsing SNMP packet version: %w", err)
 	}
@@ -982,11 +982,13 @@ func (x *GoSNMP) unmarshalVersionFromHeader(packet []byte, response *SnmpPacket)
 		return 0, 0, fmt.Errorf("error parsing SNMP packet, packet length %d cursor %d", len(packet), cursor)
 	}
 
-	if version, ok := rawVersion.(int); ok {
+	switch SnmpVersion(version) { //nolint:gosec
+	case Version1, Version2c, Version3:
 		x.Logger.Printf("Parsed version %d", version)
 		return SnmpVersion(version), cursor, nil //nolint:gosec
+	default:
+		return 0, 0, fmt.Errorf("unsupported SNMP version %d", version)
 	}
-	return 0, cursor, err
 }
 
 func (x *GoSNMP) unmarshalHeader(packet []byte, response *SnmpPacket) (int, error) {
@@ -1005,7 +1007,7 @@ func (x *GoSNMP) unmarshalHeader(packet []byte, response *SnmpPacket) (int, erro
 		x.Logger.Printf("UnmarshalV3Header done. [with SecurityParameters]. Header Size %d. Last 4 Bytes=[%v]", cursor-oldcursor, packet[cursor-4:cursor])
 	} else {
 		// Parse community
-		rawCommunity, count, err := parseRawField(x.Logger, packet[cursor:], "community")
+		community, count, err := parseStringField(x.Logger, packet[cursor:], "community")
 		if err != nil {
 			return 0, fmt.Errorf("error parsing community string: %w", err)
 		}
@@ -1014,10 +1016,8 @@ func (x *GoSNMP) unmarshalHeader(packet []byte, response *SnmpPacket) (int, erro
 			return 0, fmt.Errorf("error parsing SNMP packet, packet length %d cursor %d", len(packet), cursor)
 		}
 
-		if community, ok := rawCommunity.(string); ok {
-			response.Community = community
-			x.Logger.Printf("Parsed community %s", community)
-		}
+		response.Community = community
+		x.Logger.Printf("Parsed community %s", community)
 	}
 	return cursor, nil
 }
@@ -1070,7 +1070,7 @@ func (x *GoSNMP) unmarshalResponse(packet []byte, response *SnmpPacket) error {
 	x.Logger.Printf("getResponseLength: %d", getResponseLength)
 
 	// Parse Request-ID
-	rawRequestID, count, err := parseRawField(x.Logger, packet[cursor:], "request id")
+	requestid, count, err := parseIntField(x.Logger, packet[cursor:], "request id")
 	if err != nil {
 		return fmt.Errorf("error parsing SNMP packet request ID: %w", err)
 	}
@@ -1079,14 +1079,12 @@ func (x *GoSNMP) unmarshalResponse(packet []byte, response *SnmpPacket) error {
 		return fmt.Errorf("error parsing SNMP packet, packet length %d cursor %d", len(packet), cursor)
 	}
 
-	if requestid, ok := rawRequestID.(int); ok {
-		response.RequestID = uint32(requestid) //nolint:gosec
-		x.Logger.Printf("requestID: %d", response.RequestID)
-	}
+	response.RequestID = uint32(requestid) //nolint:gosec
+	x.Logger.Printf("requestID: %d", response.RequestID)
 
 	if response.PDUType == GetBulkRequest {
 		// Parse Non Repeaters
-		rawNonRepeaters, count, err := parseRawField(x.Logger, packet[cursor:], "non repeaters")
+		nonRepeaters, count, err := parseIntField(x.Logger, packet[cursor:], "non repeaters")
 		if err != nil {
 			return fmt.Errorf("error parsing SNMP packet non repeaters: %w", err)
 		}
@@ -1095,12 +1093,10 @@ func (x *GoSNMP) unmarshalResponse(packet []byte, response *SnmpPacket) error {
 			return fmt.Errorf("error parsing SNMP packet, packet length %d cursor %d", len(packet), cursor)
 		}
 
-		if nonRepeaters, ok := rawNonRepeaters.(int); ok {
-			response.NonRepeaters = uint8(nonRepeaters) //nolint:gosec
-		}
+		response.NonRepeaters = uint8(nonRepeaters) //nolint:gosec
 
 		// Parse Max Repetitions
-		rawMaxRepetitions, count, err := parseRawField(x.Logger, packet[cursor:], "max repetitions")
+		maxRepetitions, count, err := parseIntField(x.Logger, packet[cursor:], "max repetitions")
 		if err != nil {
 			return fmt.Errorf("error parsing SNMP packet max repetitions: %w", err)
 		}
@@ -1109,12 +1105,10 @@ func (x *GoSNMP) unmarshalResponse(packet []byte, response *SnmpPacket) error {
 			return fmt.Errorf("error parsing SNMP packet, packet length %d cursor %d", len(packet), cursor)
 		}
 
-		if maxRepetitions, ok := rawMaxRepetitions.(int); ok {
-			response.MaxRepetitions = uint32(maxRepetitions & 0x7FFFFFFF)
-		}
+		response.MaxRepetitions = uint32(maxRepetitions & 0x7FFFFFFF) //nolint:gosec
 	} else {
 		// Parse Error-Status
-		rawError, count, err := parseRawField(x.Logger, packet[cursor:], "error-status")
+		errorStatus, count, err := parseIntField(x.Logger, packet[cursor:], "error-status")
 		if err != nil {
 			return fmt.Errorf("error parsing SNMP packet error: %w", err)
 		}
@@ -1123,13 +1117,11 @@ func (x *GoSNMP) unmarshalResponse(packet []byte, response *SnmpPacket) error {
 			return fmt.Errorf("error parsing SNMP packet, packet length %d cursor %d", len(packet), cursor)
 		}
 
-		if errorStatus, ok := rawError.(int); ok {
-			response.Error = SNMPError(errorStatus)                //nolint:gosec
-			x.Logger.Printf("errorStatus: %d", uint8(errorStatus)) //nolint:gosec
-		}
+		response.Error = SNMPError(errorStatus)                //nolint:gosec
+		x.Logger.Printf("errorStatus: %d", uint8(errorStatus)) //nolint:gosec
 
 		// Parse Error-Index
-		rawErrorIndex, count, err := parseRawField(x.Logger, packet[cursor:], "error index")
+		errorindex, count, err := parseIntField(x.Logger, packet[cursor:], "error index")
 		if err != nil {
 			return fmt.Errorf("error parsing SNMP packet error index: %w", err)
 		}
@@ -1138,10 +1130,8 @@ func (x *GoSNMP) unmarshalResponse(packet []byte, response *SnmpPacket) error {
 			return fmt.Errorf("error parsing SNMP packet, packet length %d cursor %d", len(packet), cursor)
 		}
 
-		if errorindex, ok := rawErrorIndex.(int); ok {
-			response.ErrorIndex = uint8(errorindex)               //nolint:gosec
-			x.Logger.Printf("error-index: %d", uint8(errorindex)) //nolint:gosec
-		}
+		response.ErrorIndex = uint8(errorindex)               //nolint:gosec
+		x.Logger.Printf("error-index: %d", uint8(errorindex)) //nolint:gosec
 	}
 
 	return x.unmarshalVBL(packet[cursor:], response)
@@ -1160,7 +1150,7 @@ func (x *GoSNMP) unmarshalTrapV1(packet []byte, response *SnmpPacket) error {
 	x.Logger.Printf("getResponseLength: %d", getResponseLength)
 
 	// Parse Enterprise
-	rawEnterprise, count, err := parseRawField(x.Logger, packet[cursor:], "enterprise")
+	enterprise, count, err := parseOIDField(x.Logger, packet[cursor:], "enterprise")
 	if err != nil {
 		return fmt.Errorf("error parsing SNMP packet error: %w", err)
 	}
@@ -1170,13 +1160,11 @@ func (x *GoSNMP) unmarshalTrapV1(packet []byte, response *SnmpPacket) error {
 		return fmt.Errorf("error parsing SNMP packet, packet length %d cursor %d", len(packet), cursor)
 	}
 
-	if Enterprise, ok := rawEnterprise.(string); ok {
-		response.Enterprise = Enterprise
-		x.Logger.Printf("Enterprise: %+v", Enterprise)
-	}
+	response.Enterprise = enterprise
+	x.Logger.Printf("Enterprise: %+v", enterprise)
 
 	// Parse AgentAddress
-	rawAgentAddress, count, err := parseRawField(x.Logger, packet[cursor:], "agent-address")
+	agentAddress, count, err := parseIPAddressField(x.Logger, packet[cursor:], "agent-address")
 	if err != nil {
 		return fmt.Errorf("error parsing SNMP packet error: %w", err)
 	}
@@ -1185,13 +1173,11 @@ func (x *GoSNMP) unmarshalTrapV1(packet []byte, response *SnmpPacket) error {
 		return fmt.Errorf("error parsing SNMP packet, packet length %d cursor %d", len(packet), cursor)
 	}
 
-	if AgentAddress, ok := rawAgentAddress.(string); ok {
-		response.AgentAddress = AgentAddress
-		x.Logger.Printf("AgentAddress: %s", AgentAddress)
-	}
+	response.AgentAddress = agentAddress
+	x.Logger.Printf("AgentAddress: %s", agentAddress)
 
 	// Parse GenericTrap
-	rawGenericTrap, count, err := parseRawField(x.Logger, packet[cursor:], "generic-trap")
+	genericTrap, count, err := parseIntField(x.Logger, packet[cursor:], "generic-trap")
 	if err != nil {
 		return fmt.Errorf("error parsing SNMP packet error: %w", err)
 	}
@@ -1200,13 +1186,11 @@ func (x *GoSNMP) unmarshalTrapV1(packet []byte, response *SnmpPacket) error {
 		return fmt.Errorf("error parsing SNMP packet, packet length %d cursor %d", len(packet), cursor)
 	}
 
-	if GenericTrap, ok := rawGenericTrap.(int); ok {
-		response.GenericTrap = GenericTrap
-		x.Logger.Printf("GenericTrap: %d", GenericTrap)
-	}
+	response.GenericTrap = genericTrap
+	x.Logger.Printf("GenericTrap: %d", genericTrap)
 
 	// Parse SpecificTrap
-	rawSpecificTrap, count, err := parseRawField(x.Logger, packet[cursor:], "specific-trap")
+	specificTrap, count, err := parseIntField(x.Logger, packet[cursor:], "specific-trap")
 	if err != nil {
 		return fmt.Errorf("error parsing SNMP packet error: %w", err)
 	}
@@ -1215,13 +1199,11 @@ func (x *GoSNMP) unmarshalTrapV1(packet []byte, response *SnmpPacket) error {
 		return fmt.Errorf("error parsing SNMP packet, packet length %d cursor %d", len(packet), cursor)
 	}
 
-	if SpecificTrap, ok := rawSpecificTrap.(int); ok {
-		response.SpecificTrap = SpecificTrap
-		x.Logger.Printf("SpecificTrap: %d", SpecificTrap)
-	}
+	response.SpecificTrap = specificTrap
+	x.Logger.Printf("SpecificTrap: %d", specificTrap)
 
 	// Parse TimeStamp
-	rawTimestamp, count, err := parseRawField(x.Logger, packet[cursor:], "time-stamp")
+	timestamp, count, err := parseTimeTicksField(x.Logger, packet[cursor:], "time-stamp")
 	if err != nil {
 		return fmt.Errorf("error parsing SNMP packet error: %w", err)
 	}
@@ -1230,10 +1212,8 @@ func (x *GoSNMP) unmarshalTrapV1(packet []byte, response *SnmpPacket) error {
 		return fmt.Errorf("error parsing SNMP packet, packet length %d cursor %d", len(packet), cursor)
 	}
 
-	if Timestamp, ok := rawTimestamp.(uint); ok {
-		response.Timestamp = Timestamp
-		x.Logger.Printf("Timestamp: %d", Timestamp)
-	}
+	response.Timestamp = timestamp
+	x.Logger.Printf("Timestamp: %d", timestamp)
 
 	return x.unmarshalVBL(packet[cursor:], response)
 }
@@ -1286,16 +1266,11 @@ func (x *GoSNMP) unmarshalVBL(packet []byte, response *SnmpPacket) error {
 		cursor += cursorInc
 
 		// Parse OID
-		rawOid, oidLength, err := parseRawField(x.Logger, packet[cursor:vbEnd], "OID")
+		oid, oidLength, err := parseOIDField(x.Logger, packet[cursor:vbEnd], "OID")
 		if err != nil {
 			return fmt.Errorf("error parsing OID Value: %w", err)
 		}
 		cursor += oidLength
-
-		oid, ok := rawOid.(string)
-		if !ok {
-			return fmt.Errorf("unable to type assert rawOid |%v| to string", rawOid)
-		}
 		x.Logger.Printf("OID: %s", oid)
 
 		valueSlice := packet[cursor:vbEnd]
